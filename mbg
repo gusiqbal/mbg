@@ -1,0 +1,102 @@
+#!/usr/bin/env bash
+# mbg (Mac Bin Gone): list known junk locations on macOS, optionally clean them.
+#   mbg            -> interactive menu
+#   mbg scan       -> table only (read-only)
+#   mbg clean KEY  -> clean one item (asks first)
+#   mbg clean all  -> clean every item (asks per item)
+set -u
+H=$HOME
+# key|path(s) for size|clean command
+ITEMS='
+go-build|'"$H"'/Library/Caches/go-build|go clean -cache
+go-mod|'"$H"'/go/pkg/mod|go clean -modcache
+yarn|'"$H"'/Library/Caches/Yarn|yarn cache clean
+npm|'"$H"'/.npm/_cacache|npm cache clean --force
+brew|'"$H"'/Library/Caches/Homebrew|brew cleanup --prune=all -s
+gradle-cache|'"$H"'/.gradle/caches;'"$H"'/.gradle/wrapper|rm -rf "'"$H"'/.gradle/caches" "'"$H"'/.gradle/wrapper/dists"
+android-avd|'"$H"'/.android/avd|rm -rf "'"$H"'/.android/avd"/*   # deletes all emulators
+onedrive-logs|'"$H"'/Library/Logs/OneDrive|rm -rf "'"$H"'/Library/Logs/OneDrive"/*
+claude-vm|'"$H"'/Library/Application Support/Claude/vm_bundles|rm -rf "'"$H"'/Library/Application Support/Claude/vm_bundles"/*
+claude-sim|'"$H"'/Library/Application Support/Claude/simulator-builds|rm -rf "'"$H"'/Library/Application Support/Claude/simulator-builds"/*
+docker-build|'"$H"'/Library/Containers/com.docker.docker|docker builder prune -af
+docker-images|'"$H"'/Library/Containers/com.docker.docker|docker image prune -af
+xcode-derived|'"$H"'/Library/Developer/Xcode/DerivedData|rm -rf "'"$H"'/Library/Developer/Xcode/DerivedData"/*
+ios-support|'"$H"'/Library/Developer/Xcode/iOS DeviceSupport|rm -rf "'"$H"'/Library/Developer/Xcode/iOS DeviceSupport"/*
+simulators|'"$H"'/Library/Developer/CoreSimulator/Devices|xcrun simctl delete unavailable
+browser-cache|'"$H"'/Library/Caches/Google;'"$H"'/Library/Caches/Microsoft Edge|rm -rf "'"$H"'/Library/Caches/Google" "'"$H"'/Library/Caches/Microsoft Edge"
+codex-cache|'"$H"'/Library/Caches/com.openai.codex|rm -rf "'"$H"'/Library/Caches/com.openai.codex"
+user-caches|'"$H"'/Library/Caches|rm -rf "'"$H"'/Library/Caches"/*
+'
+size() { IFS=";" read -ra P <<<"$1"; du -xsk "${P[@]}" 2>/dev/null | awk '{s+=$1} END{printf "%.1fG", s/1048576}'; }
+scan() {
+  printf "%-15s %8s  %s\n" KEY SIZE CLEANS-WITH
+  echo "$ITEMS" | grep . | while IFS='|' read -r k p c; do
+    printf "%-15s %8s  %s\n" "$k" "$(size "$p")" "$c"
+  done
+  echo; echo "Docker.raw is sparse: apparent size != real size. 'user-caches' includes go-build/yarn/brew/browser."
+}
+clean() {
+  local want=$1 hit=0
+  echo "$ITEMS" | grep . | while IFS='|' read -r k p c; do
+    [ "$want" = all ] || [ "$want" = "$k" ] || continue
+    hit=1
+    printf "\n%s (%s)\n  $ %s\n  run? [y/N] " "$k" "$(size "$p")" "$c"
+    read -r a </dev/tty
+    [ "$a" = y ] && eval "$c"
+  done
+}
+B=$'\e[1m' D=$'\e[2m' R=$'\e[0m' RED=$'\e[31m' GRN=$'\e[32m' YEL=$'\e[33m' CYN=$'\e[36m' MAG=$'\e[35m' BLU=$'\e[34m'
+banner() {
+  clear; echo "${D}welcome to${R}"
+  printf '%s\n' "${B}${BLU}"' __  __  ____   ____ ' \
+    '|  \/  || __ ) / ___|' \
+    '| |\/| ||  _ \| |  _ ' \
+    '| |  | || |_) | |_| |' \
+    '|_|  |_||____/ \____|'"${R}  ${B}Mac Bin Gone${R}" ''
+}
+main() {
+  while :; do
+    banner
+    echo " ${B}1)${R} clean your mac system files"
+    echo " ${B}2)${R} show largest folders in home"
+    echo " ${B}q)${R} quit"
+    printf "\nselect menu: "; read -r a
+    case "$a" in 1) menu ;; 2) largest ;; q) exit 0 ;; esac
+  done
+}
+largest() {
+  clear; echo "${B}largest folders in $HOME${R} (top 20, scanning...)"; echo
+  du -xsk "$HOME"/* "$HOME"/.[!.]* 2>/dev/null | sort -rn | head -20 \
+    | awk -v y="$YEL" -v b="$B" -v r="$R" '{sz=sprintf("%.1fG",$1/1048576); $1=""; sub(/^ /,""); printf "%s%8s%s  %s\n", (NR==1?b y:""), sz, r, $0}'
+  printf "\n[enter] utk kembali "; read -r _
+}
+kb() { IFS=";" read -ra P <<<"$1"; du -xsk "${P[@]}" 2>/dev/null | awk '{s+=$1} END{print s+0}'; }
+menu() {
+  local K=() P=() C=() S=() i a n c max
+  while IFS='|' read -r k p c; do K+=("$k"); P+=("$p"); C+=("$c"); done < <(echo "$ITEMS" | grep .)
+  while :; do
+    clear; df -h / | awk -v b="$B" -v r="$R" 'NR==2{print b "disk:" r, $3, "used /", $2, "("$5")"}'; echo
+    max=0; for i in "${!K[@]}"; do S[$i]=$(kb "${P[$i]}"); [ "${S[$i]}" -gt "${S[$max]}" ] && max=$i; done
+    for i in "${!K[@]}"; do
+      local g; g=$(awk -v k="${S[$i]}" 'BEGIN{printf "%.1fG", k/1048576}')
+      if [ "$i" = "$max" ]; then printf " ${B}${YEL}%2d) %-15s %8s  <- largest${R}\n" $((i+1)) "${K[$i]}" "$g"
+      elif [ "${S[$i]}" -lt 102400 ]; then printf " ${D}%2d) %-15s %8s${R}\n" $((i+1)) "${K[$i]}" "$g"
+      else printf " %2d) ${CYN}%-15s${R} %8s\n" $((i+1)) "${K[$i]}" "$g"; fi
+    done
+    printf "\npilih nomor (spasi utk banyak, a=semua, q=kembali): "; read -r a
+    [ "$a" = q ] && return
+    [ "$a" = a ] && a=$(seq -s ' ' 1 ${#K[@]})
+    for n in $a; do
+      i=$((n-1)); [ -n "${K[$i]:-}" ] || continue
+      printf "\n${B}%s${R}: ${D}%s${R}\n  jalankan? [y/N] " "${K[$i]}" "${C[$i]}"; read -r c
+      [ "$c" = y ] && { eval "${C[$i]}" && echo "${GRN}done${R}" || echo "${RED}failed${R}"; }
+    done
+    printf "\n[enter] utk lanjut "; read -r _
+  done
+}
+case "${1:-menu}" in
+  menu) main ;;
+  scan) scan ;;
+  clean) [ $# -ge 2 ] || { echo "usage: mbg clean KEY|all"; exit 1; }; clean "$2"; echo; df -h / | tail -1 ;;
+  *) echo "usage: mbg [menu|scan|clean KEY|all]"; exit 1 ;;
+esac
