@@ -1,0 +1,11 @@
+{
+  "name": "mac-bin-gone",
+  "version": "0.1.0",
+  "description": "Interactive CLI to find and clean junk on macOS: caches, logs, build artefacts, simulators, Docker leftovers",
+  "bin": { "mbg": "./mbg" },
+  "files": ["mbg"],
+  "os": ["darwin"],
+  "license": "MIT",
+  "repository": "github:gusiqbal/mbg",
+  "keywords": ["macos", "cleanup", "disk", "cache", "junk", "cli"]
+}

@@ -4,6 +4,7 @@
 #   mbg scan       -> table only (read-only)
 #   mbg clean KEY  -> clean one item (asks first)
 #   mbg clean all  -> clean every item (asks per item)
+#   mbg items [KEY] | top DIR | old ROOT [DAYS]  -> tab-separated lists, read by the Mac app in app/
 set -u
 H=$HOME
 # key|path(s) for size|clean command
@@ -45,9 +46,57 @@ clean() {
     [ "$a" = y ] && eval "$c"
   done
 }
+items() {  # key, kb, paths, command; one line per item, printed as each size is measured
+  echo "$ITEMS" | grep . | while IFS='|' read -r k p c; do
+    [ -z "${1:-}" ] || [ "$1" = "$k" ] || continue
+    printf '%s\t%s\t%s\t%s\n' "$k" "$(kb "$p")" "$p" "$c"
+  done
+}
+toplist() { du -xsk "$1"/* "$1"/.[!.]* 2>/dev/null | sort -rn | head -20; }  # kb, path
+oldlist() {  # kb, path: build dirs of 10M or more, untouched for more than $2 days
+  find "$1" -type d \( -name node_modules -o -name .next -o -name dist -o -name build -o -name target \) -prune -mtime +"${2:-30}" -print0 2>/dev/null | xargs -0 du -xsk 2>/dev/null | awk '$1>=10240' | sort -rn
+}
 B=$'\e[1m' D=$'\e[2m' R=$'\e[0m' RED=$'\e[31m' GRN=$'\e[32m' YEL=$'\e[33m' CYN=$'\e[36m' MAG=$'\e[35m' BLU=$'\e[34m'
+CLS=$'\e[H\e[J' HIDE=$'\e[?25l' SHOW=$'\e[?25h'
+# pick HEADER MULTI ITEM... : arrow-key list. Sets PICK to the chosen 0-based indices.
+# Returns 0 on enter, 1 on back (b / left), 2 on q.
+pick() {
+  local hdr=$1 multi=$2; shift 2
+  local it=("$@") n=$# cur=0 top=0 i k box rows rc on=()
+  rows=$(( $(tput lines) - $(printf '%s\n' "$hdr" | wc -l) - 4 )); [ $rows -lt 3 ] && rows=3
+  printf %s "$HIDE"; stty -echo
+  while :; do
+    [ $cur -lt $top ] && top=$cur
+    [ $cur -ge $((top + rows)) ] && top=$((cur - rows + 1))
+    printf '%s%s\n\n' "$CLS" "$hdr"
+    for ((i = top; i < n && i < top + rows; i++)); do
+      box=""; [ "$multi" = 1 ] && { [ "${on[i]:-}" = 1 ] && box="${GRN}[x]${R} " || box="[ ] "; }
+      if [ $i = $cur ]; then printf " ${B}${CYN}>${R} %s%s\n" "$box" "${it[i]}"; else printf "   %s%s\n" "$box" "${it[i]}"; fi
+    done
+    [ $n -gt $rows ] && printf "${D}   %d-%d of %d${R}\n" $((top + 1)) $i $n
+    if [ "$multi" = 1 ]; then printf "\n${D}↑/↓ move  space select  a all  enter run  b back  q menu${R}"
+    else printf "\n${D}↑/↓ move  enter open  b back  q quit${R}"; fi
+    IFS= read -rsn1 k
+    [ "$k" = $'\e' ] && { read -rsn2 k; k=${k#[}; }   # arrows arrive as ESC [ A..D
+    case "$k" in
+      A|k) [ $cur -gt 0 ] && cur=$((cur - 1)) ;;
+      B|j) [ $cur -lt $((n - 1)) ] && cur=$((cur + 1)) ;;
+      ' ') [ "$multi" = 1 ] && { [ "${on[cur]:-}" = 1 ] && on[cur]=0 || on[cur]=1; } ;;
+      a) [ "$multi" = 1 ] && for ((i = 0; i < n; i++)); do on[i]=1; done ;;
+      ''|C)
+        [ "$multi" = 1 ] && [ "$k" = C ] && continue   # right arrow never runs a clean
+        PICK=(); for ((i = 0; i < n; i++)); do [ "${on[i]:-}" = 1 ] && PICK+=($i); done
+        [ ${#PICK[@]} = 0 ] && PICK=($cur)
+        rc=0; break ;;
+      b|D) rc=1; break ;;
+      q) rc=2; break ;;
+    esac
+  done
+  printf %s "$SHOW"; stty echo
+  return $rc
+}
 banner() {
-  clear; echo "${D}welcome to${R}"
+  echo "${D}welcome to${R}"
   printf '%s\n' "${B}${BLU}"' __  __  ____   ____ ' \
     '|  \/  || __ ) / ___|' \
     '| |\/| ||  _ \| |  _ ' \
@@ -55,69 +104,60 @@ banner() {
     '|_|  |_||____/ \____|'"${R}  ${B}Mac Bin Gone${R}" ''
 }
 main() {
+  trap 'printf %s "$SHOW"; stty echo' EXIT   # pick hides the cursor and echo; give both back on any exit
+  trap 'exit 130' INT
   while :; do
-    banner
-    local od; od=$(kb "$HOME/Library/Logs/OneDrive")
-    [ "$od" -gt 1048576 ] && printf "${RED}${B}warning:${R}${RED} OneDrive logs = %.1fG, still growing? quit OneDrive then clean item onedrive-logs${R}\n\n" "$(awk -v k=$od 'BEGIN{print k/1048576}')"
-    echo " ${B}1)${R} clean your mac system files"
-    echo " ${B}2)${R} show largest folders in home"
-    echo " ${B}3)${R} clean stale node_modules / build dirs"
-    echo " ${B}q)${R} quit"
-    printf "\nselect menu: "; read -r a || exit 0
-    case "$a" in 1) menu ;; 2) largest ;; 3) stale ;; q) exit 0 ;; esac
+    local h od; h=$(banner)
+    od=$(kb "$HOME/Library/Logs/OneDrive")
+    [ "$od" -gt 1048576 ] && h+=$(printf "\n${RED}${B}warning:${R}${RED} OneDrive logs = %.1fG, still growing? quit OneDrive then clean item onedrive-logs${R}" "$(awk -v k=$od 'BEGIN{print k/1048576}')")
+    pick "$h" 0 "clean your mac system files" "show largest folders in home" "clean stale node_modules / build dirs" "quit" || exit 0
+    case $PICK in 0) menu ;; 1) largest ;; 2) stale ;; 3) exit 0 ;; esac
   done
 }
-largest() {  # drill-down: number = enter folder, b = up, q = main menu
-  local dir=${1:-$HOME} L=() a
+largest() {  # drill-down: enter = open folder, b = up, q = main menu
+  local dir=${1:-$HOME} L=() T=() k d
+  printf '%s%s' "$CLS" "${B}largest in $dir${R} (top 20, scanning...)"
+  while IFS=$'\t' read -r k d; do L+=("$d"); T+=("$(printf '%8s  %s' "$(hg "$k")" "${d##*/}")"); done \
+    < <(toplist "$dir")
+  [ ${#T[@]} = 0 ] && { printf "\n\nempty\n[enter] "; read -r _; return 0; }
+  T[0]="$B$YEL${T[0]}$R"
   while :; do
-    clear; echo "${B}largest in $dir${R} (top 20, scanning...)"; echo
-    L=(); local i=0 k d
-    while IFS=$'\t' read -r k d; do L+=("$d")
-      printf " %s%2d) %8s  %s%s\n" "$([ $i = 0 ] && echo "$B$YEL")" $((i+1)) "$(hg "$k")" "${d##*/}" "$R"; i=$((i+1))
-    done < <(du -xsk "$dir"/* "$dir"/.[!.]* 2>/dev/null | sort -rn | head -20)
-    printf "\nnomor=masuk, b=naik, q=menu: "; read -r a
-    case "$a" in q) return 1 ;; b|"") return 0 ;; esac
-    [ -d "${L[$((a-1))]:-}" ] && { largest "${L[$((a-1))]}" || return 1; }
+    pick "${B}largest in $dir${R}" 0 "${T[@]}"; case $? in 1) return 0 ;; 2) return 1 ;; esac
+    [ -d "${L[$PICK]}" ] && { largest "${L[$PICK]}" || return 1; }
   done
 }
 stale() {  # ponytail: staleness = dir mtime (last install/build), not project activity
-  local root a n D=() c
-  printf "project root [%s/udd]: " "$HOME"; read -r root; root=${root:-$HOME/udd}
-  clear; echo "${B}build dirs untouched >30 days under $root${R} (scanning...)"; echo
-  local k d i=0
-  while IFS=$'\t' read -r k d; do D+=("$d")
-    printf " %2d) %8s  %s\n" $((i+1)) "$(hg "$k")" "${d#$root/}"; i=$((i+1))
-  done < <(find "$root" -type d \( -name node_modules -o -name .next -o -name dist -o -name build -o -name target \) -prune -mtime +30 -print0 2>/dev/null | xargs -0 du -xsk 2>/dev/null | awk '$1>=10240' | sort -rn)
-  [ ${#D[@]} = 0 ] && { echo "nothing stale"; printf "\n[enter] "; read -r _; return; }
-  printf "\npilih nomor (spasi utk banyak, a=semua, q=kembali): "; read -r a
-  [ "$a" = q ] && return
-  [ "$a" = a ] && a=$(seq -s ' ' 1 ${#D[@]})
-  for n in $a; do
-    i=$((n-1)); [ -n "${D[$i]:-}" ] || continue
-    printf "rm -rf %s ? [y/N] " "${D[$i]}"; read -r c
-    [ "$c" = y ] && { rm -rf "${D[$i]}" && echo "${GRN}done${R}" || echo "${RED}failed${R}"; }
+  local root DIRS=() T=() c k d i
+  printf '%s' "$CLS"; printf "project root [%s/udd]: " "$HOME"; read -r root; root=${root:-$HOME/udd}
+  printf '%s%s' "$CLS" "${B}build dirs untouched >30 days under $root${R} (scanning...)"
+  while IFS=$'\t' read -r k d; do DIRS+=("$d"); T+=("$(printf '%8s  %s' "$(hg "$k")" "${d#$root/}")"); done \
+    < <(oldlist "$root")
+  [ ${#DIRS[@]} = 0 ] && { printf "\n\nnothing stale\n[enter] "; read -r _; return; }
+  pick "${B}build dirs untouched >30 days under $root${R}" 1 "${T[@]}" || return
+  printf '%s' "$CLS"
+  for i in "${PICK[@]}"; do
+    printf "rm -rf %s ? [y/N] " "${DIRS[$i]}"; read -r c
+    [ "$c" = y ] && { rm -rf "${DIRS[$i]}" && echo "${GRN}done${R}" || echo "${RED}failed${R}"; }
   done
   printf "\n[enter] utk kembali "; read -r _
 }
 hg() { awk -v k="$1" 'BEGIN{ if (k>=1048576) printf "%.1fG",k/1048576; else printf "%.0fM",k/1024 }'; }
 kb() { IFS=";" read -ra P <<<"$1"; du -xsk "${P[@]}" 2>/dev/null | awk '{s+=$1} END{print s+0}'; }
 menu() {
-  local K=() P=() C=() S=() i a n c max
+  local K=() P=() C=() S=() T=() i c g max
   while IFS='|' read -r k p c; do K+=("$k"); P+=("$p"); C+=("$c"); done < <(echo "$ITEMS" | grep .)
   while :; do
-    clear; df -h / | awk -v b="$B" -v r="$R" 'NR==2{print b "disk:" r, $3, "used /", $2, "("$5")"}'; echo
+    printf '%s%s' "$CLS" "scanning sizes..."
     max=0; for i in "${!K[@]}"; do S[$i]=$(kb "${P[$i]}"); [ "${S[$i]}" -gt "${S[$max]}" ] && max=$i; done
-    for i in "${!K[@]}"; do
-      local g; g=$(hg "${S[$i]}")
-      if [ "$i" = "$max" ]; then printf " ${B}${YEL}%2d) %-15s %8s  <- largest${R}\n" $((i+1)) "${K[$i]}" "$g"
-      elif [ "${S[$i]}" -lt 102400 ]; then printf " ${D}%2d) %-15s %8s${R}\n" $((i+1)) "${K[$i]}" "$g"
-      else printf " %2d) ${CYN}%-15s${R} %8s\n" $((i+1)) "${K[$i]}" "$g"; fi
+    T=(); for i in "${!K[@]}"; do
+      g=$(hg "${S[$i]}")
+      if [ "$i" = "$max" ]; then T+=("$(printf "${B}${YEL}%-15s %8s  <- largest${R}" "${K[$i]}" "$g")")
+      elif [ "${S[$i]}" -lt 102400 ]; then T+=("$(printf "${D}%-15s %8s${R}" "${K[$i]}" "$g")")
+      else T+=("$(printf "${CYN}%-15s${R} %8s" "${K[$i]}" "$g")"); fi
     done
-    printf "\npilih nomor (spasi utk banyak, a=semua, q=kembali): "; read -r a
-    [ "$a" = q ] && return
-    [ "$a" = a ] && a=$(seq -s ' ' 1 ${#K[@]})
-    for n in $a; do
-      i=$((n-1)); [ -n "${K[$i]:-}" ] || continue
+    pick "$(df -h "$HOME" | awk -v b="$B" -v r="$R" 'NR==2{print b "disk:" r, $3, "used /", $2, "("$5")"}')" 1 "${T[@]}" || return
+    printf '%s' "$CLS"
+    for i in "${PICK[@]}"; do
       printf "\n${B}%s${R}: ${D}%s${R}\n  jalankan? [y/N] " "${K[$i]}" "${C[$i]}"; read -r c
       [ "$c" = y ] && { eval "${C[$i]}" && echo "${GRN}done${R}" || echo "${RED}failed${R}"; }
     done
@@ -127,6 +167,9 @@ menu() {
 case "${1:-menu}" in
   menu) main ;;
   scan) scan ;;
-  clean) [ $# -ge 2 ] || { echo "usage: mbg clean KEY|all"; exit 1; }; clean "$2"; echo; df -h / | tail -1 ;;
-  *) echo "usage: mbg [menu|scan|clean KEY|all]"; exit 1 ;;
+  clean) [ $# -ge 2 ] || { echo "usage: mbg clean KEY|all"; exit 1; }; clean "$2"; echo; df -h "$HOME" | tail -1 ;;
+  items) items "${2:-}" ;;
+  top) toplist "${2:-$HOME}" ;;
+  old) oldlist "${2:-$HOME/udd}" "${3:-30}" ;;
+  *) echo "usage: mbg [menu|scan|clean KEY|all|items [KEY]|top DIR|old ROOT [DAYS]]"; exit 1 ;;
 esac
