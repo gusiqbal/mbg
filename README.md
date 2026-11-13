@@ -26,4 +26,4 @@ open "app/build/Mac Bin Gone.app"
 cd app && swift test                # runs the model against a throwaway HOME
 ```
 
-Tabs: Clean up (grouped, with a confirmation that can show the exact commands), Large folders, and Old builds (moves to the Trash). It also sits in the menu bar. Building needs macOS 13 or later and Xcode's Swift toolchain.
+Tabs: Clean up (grouped, with a confirmation that can show the exact commands), Large folders, Old builds (moves to the Trash), and Activity (the heaviest apps, plus running dev servers, containers, simulators and emulators, each with a stop button). It also sits in the menu bar. Building needs macOS 13 or later and Xcode's Swift toolchain.

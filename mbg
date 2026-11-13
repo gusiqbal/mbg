@@ -5,6 +5,7 @@
 #   mbg clean KEY  -> clean one item (asks first)
 #   mbg clean all  -> clean every item (asks per item)
 #   mbg items [KEY] | top DIR | old ROOT [DAYS]  -> tab-separated lists, read by the Mac app in app/
+#   mbg procs | stack | sys | stop KIND REF      -> what is running and how loaded the Mac is, same reader
 set -u
 H=$HOME
 # key|path(s) for size|clean command
@@ -55,6 +56,46 @@ items() {  # key, kb, paths, command; one line per item, printed as each size is
 toplist() { du -xsk "$1"/* "$1"/.[!.]* 2>/dev/null | sort -rn | head -20; }  # kb, path
 oldlist() {  # kb, path: build dirs of 10M or more, untouched for more than $2 days
   find "$1" -type d \( -name node_modules -o -name .next -o -name dist -o -name build -o -name target \) -prune -mtime +"${2:-30}" -print0 2>/dev/null | xargs -0 du -xsk 2>/dev/null | awk '$1>=10240' | sort -rn
+}
+procs() (  # memKB, cpu%, count, stoppable, app, pids: processes added up per app, most memory first
+  export LC_ALL=C
+  { ps -Ao pid=,uid=,comm=; echo ---; top -l 2 -s 1 -n 2000 -stats pid,cpu,mem | awk '/^PID/{n++; next} n==2'; } | awk -v me="$(id -u)" '
+    /^---$/ { top = 1; next }
+    !top { path = $0; sub(/^ *[0-9]+ +[0-9]+ /, "", path); name = path
+           if (match(path, /[^\/]+\.app\//)) name = substr(path, RSTART, RLENGTH - 5); else sub(/.*\//, "", name)
+           app[$1] = name; mine[$1] = ($2 == me && path !~ /^\/(System|Library|usr\/(libexec|sbin|bin)|sbin|bin)\//); next }
+    ($1 in app) { v = $3 + 0; if ($3 ~ /G/) v *= 1048576; else if ($3 ~ /M/) v *= 1024; else if ($3 ~ /B/) v /= 1024
+           a = app[$1]; kb[a] += v; cpu[a] += $2; n[a]++; pids[a] = pids[a] " " $1; if (!mine[$1]) locked[a] = 1 }
+    END { for (a in kb) printf "%d\t%.1f\t%d\t%d\t%s\t%s\n", kb[a], cpu[a], n[a], !locked[a], a, substr(pids[a], 2) }' | sort -rn | head -15
+)
+stack() {  # kind, ref, name, detail: dev servers, containers, simulators and emulators that are running
+  local pid ports exe
+  # ponytail: a dev server is any listener whose binary sits outside system and app folders; widen the pattern if it misses one
+  lsof -nP -iTCP -sTCP:LISTEN 2>/dev/null | awk 'NR>1 { n = split($9, a, ":"); if (!seen[$2 a[n]]++) p[$2] = p[$2] " :" a[n] } END { for (i in p) print i "\t" p[i] }' | sort -n | while IFS=$'\t' read -r pid ports; do
+    exe=$(ps -o comm= -p "$pid")
+    case "$exe" in ""|/System/*|/usr/libexec/*|/usr/sbin/*|/Applications/*|/Library/*|"$H"/Library/*|"$H"/.vscode/*) continue ;; esac
+    printf 'port\t%s\t%s%s\t%s\n' "$pid" "${exe##*/}" "$ports" "$(lsof -a -p "$pid" -d cwd -Fn 2>/dev/null | sed -n 's/^n//p')"
+  done
+  # only ask a tool that is already running: docker and simctl would otherwise start their own background service
+  pgrep -qf 'OrbStack Helper|com.docker.backend|dockerd' && docker ps --format $'docker\t{{.ID}}\t{{.Names}}\t{{.Status}}' 2>/dev/null
+  pgrep -q launchd_sim && xcrun simctl list devices booted 2>/dev/null | awk -F' \\(' '/\(Booted\)/ { name = $1; sub(/^ +/, "", name); id = $2; sub(/\).*/, "", id); print "sim\t" id "\t" name "\tiOS Simulator" }'
+  pgrep -fl 'qemu-system.* -avd ' | awk '{ for (i = 2; i < NF; i++) if ($i == "-avd") name = $(i + 1); print "emu\t" $1 "\t" name "\tAndroid emulator" }'
+  return 0
+}
+sys() (  # swapKB, ramKB, 1-minute load, cores, % of memory free
+  export LC_ALL=C
+  printf '%s\t%s\t%s\t%s\t%s\n' \
+    "$(sysctl -n vm.swapusage | awk '{ v = $6 + 0; if ($6 ~ /G/) v *= 1024; printf "%d", v * 1024 }')" \
+    "$(( $(sysctl -n hw.memsize) / 1024 ))" "$(sysctl -n vm.loadavg | awk '{ print $2 }')" "$(sysctl -n hw.ncpu)" \
+    "$(memory_pressure | awk '/free percentage/ { print $NF + 0 }')"
+)
+stop() {  # stop KIND REF: end one thing that stack or procs listed
+  case "$1" in
+    port|emu|pids) kill $2 ;;   # unquoted on purpose: pids is a list
+    docker) docker stop "$2" >/dev/null ;;
+    sim) xcrun simctl shutdown "$2" ;;
+    *) echo "unknown kind: $1" >&2; return 1 ;;
+  esac
 }
 B=$'\e[1m' D=$'\e[2m' R=$'\e[0m' RED=$'\e[31m' GRN=$'\e[32m' YEL=$'\e[33m' CYN=$'\e[36m' MAG=$'\e[35m' BLU=$'\e[34m'
 CLS=$'\e[H\e[J' HIDE=$'\e[?25l' SHOW=$'\e[?25h'
@@ -171,5 +212,9 @@ case "${1:-menu}" in
   items) items "${2:-}" ;;
   top) toplist "${2:-$HOME}" ;;
   old) oldlist "${2:-$HOME/udd}" "${3:-30}" ;;
-  *) echo "usage: mbg [menu|scan|clean KEY|all|items [KEY]|top DIR|old ROOT [DAYS]]"; exit 1 ;;
+  procs) procs ;;
+  stack) stack ;;
+  sys) sys ;;
+  stop) [ $# -ge 3 ] || { echo "usage: mbg stop KIND REF"; exit 1; }; stop "$2" "$3" ;;
+  *) echo "usage: mbg [menu|scan|clean KEY|all|items [KEY]|top DIR|old ROOT [DAYS]|procs|stack|sys|stop KIND REF]"; exit 1 ;;
 esac

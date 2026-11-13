@@ -49,4 +49,30 @@ import XCTest
         await m.findOld(root: home + "/proj", days: 30)
         XCTAssertEqual(m.old?.map(\.path), [home + "/proj/app/node_modules"])
     }
+
+    /// Reads the real process list (read-only) and stops only a listener this test started itself.
+    func testActivityListsAndStopsAListener() async throws {
+        let repo = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let m = Model(shell: Shell(script: repo.appendingPathComponent("mbg").path, env: ProcessInfo.processInfo.environment))
+        let port = 49152 + Int(ProcessInfo.processInfo.processIdentifier) % 10000
+        let listener = Process()
+        listener.executableURL = URL(fileURLWithPath: "/usr/bin/nc")
+        listener.arguments = ["-l", "127.0.0.1", String(port)]
+        try listener.run()
+        defer { if listener.isRunning { listener.terminate() } }
+        try await Task.sleep(nanoseconds: 300_000_000)
+
+        await m.refreshActivity()
+        XCTAssertGreaterThan(try XCTUnwrap(m.health).ramKB, 0)
+        XCTAssertEqual(m.procs.map(\.kb), m.procs.map(\.kb).sorted(by: >))
+        let me = try XCTUnwrap(m.procs.first { $0.pids.contains(ProcessInfo.processInfo.processIdentifier) }, "the test's own process is in a group")
+        XCTAssertGreaterThan(me.kb, 0)
+        XCTAssertFalse(try XCTUnwrap(m.procs.first { $0.name == "WindowServer" }).stoppable, "system processes get no Quit button")
+
+        let item = try XCTUnwrap(m.stack.first { $0.kind == "port" && $0.name.hasSuffix(":\(port)") }, "listener not listed: \(m.stack.map(\.name))")
+        await m.stop([item])
+        listener.waitUntilExit()
+        XCTAssertNil(m.activityProblem)
+        XCTAssertFalse(m.stack.contains { $0.id == item.id })
+    }
 }

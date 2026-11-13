@@ -1,5 +1,5 @@
+import AppKit
 import Combine
-import Foundation
 
 /// One line of `mbg items`: a junk location the command-line tool knows how to clean.
 struct Entry {
@@ -57,6 +57,8 @@ let catalog = [
 /// Rows under 1 MB are listed as "nothing to clean" instead of shown.
 private let smallestShownKB = 1024
 private let oneDriveWarnKB = 1 << 20   // 1 GB
+private let lowDiskKB = 10 << 20       // 10 GB
+private let overloadPerCore = 2.0      // 1-minute load per core above which the Mac feels slow
 
 struct Sized: Identifiable {
     let kb: Int, path: String
@@ -68,6 +70,42 @@ struct Step: Identifiable {
     let row: Row
     var status = Status.waiting
     var id: String { row.id }
+}
+
+/// One app's processes added up (a line of `mbg procs`).
+struct Proc: Identifiable {
+    let kb: Int, cpu: Double, count: Int, stoppable: Bool, name: String, pids: [Int32]
+    var id: String { name }
+
+    init?(_ line: String) {
+        let f = line.split(separator: "\t", maxSplits: 5, omittingEmptySubsequences: false).map(String.init)
+        guard f.count == 6, let kb = Int(f[0]), let cpu = Double(f[1]), let count = Int(f[2]) else { return nil }
+        self.kb = kb; self.cpu = cpu; self.count = count; stoppable = f[3] == "1"; name = f[4]
+        pids = f[5].split(separator: " ").compactMap { Int32($0) }
+    }
+}
+
+/// A dev server, container, simulator or emulator that is running (a line of `mbg stack`).
+struct StackItem: Identifiable {
+    let kind: String, ref: String, name: String, detail: String
+    var id: String { kind + ref }
+
+    init?(_ line: String) {
+        let f = line.split(separator: "\t", maxSplits: 3, omittingEmptySubsequences: false).map(String.init)
+        guard f.count == 4 else { return nil }
+        kind = f[0]; ref = f[1]; name = f[2]; detail = f[3]
+    }
+}
+
+/// How loaded the Mac is (the line of `mbg sys`).
+struct Health {
+    let swapKB: Int, ramKB: Int, load: Double, cores: Int, freePercent: Int
+
+    init?(_ line: String) {
+        let f = line.split(separator: "\t").map(String.init)
+        guard f.count == 5, let swap = Int(f[0]), let ram = Int(f[1]), let load = Double(f[2]), let cores = Int(f[3]), let free = Int(f[4]) else { return nil }
+        swapKB = swap; ramKB = ram; self.load = load; self.cores = cores; freePercent = free
+    }
 }
 
 /// Runs the bundled `mbg` script and the clean commands it lists.
@@ -111,7 +149,7 @@ struct Shell: Sendable {
 
 @MainActor final class Model: ObservableObject {
     enum Tab: String, CaseIterable, Identifiable {
-        case clean = "Clean up", large = "Large folders", old = "Old builds"
+        case clean = "Clean up", large = "Large folders", old = "Old builds", activity = "Activity"
         var id: Self { self }
     }
 
@@ -128,11 +166,16 @@ struct Shell: Sendable {
     @Published var freeKB = 0
     @Published var totalKB = 0
     @Published var generation = 0   // bumped when sizes on disk may have changed; the folder lists reload on it
+    @Published var procs: [Proc] = []
+    @Published var stack: [StackItem] = []
+    @Published var health: Health?
+    @Published var activityProblem: String?
 
     private(set) var shell: Shell
     let home: String
     private var order: [String] = []
     private var started = false
+    private var refreshing = false
     // One run per folder list: switching tabs must not start a second du while the first is still going.
     // ponytail: a superseded du is left to finish; keep its Process and kill it if rescans ever pile up
     private var tops: [String: Task<[Sized], Never>] = [:]
@@ -276,5 +319,47 @@ struct Shell: Sendable {
             guard f.count == 2, let kb = Int(f[0]) else { return nil }
             return Sized(kb: kb, path: String(f[1]))
         }
+    }
+
+    // MARK: Activity
+
+    func refreshActivity() async {
+        guard !refreshing else { return }
+        refreshing = true
+        defer { refreshing = false }
+        async let p = shell.mbg("procs"), s = shell.mbg("stack"), h = shell.mbg("sys")
+        procs = (await p).compactMap(Proc.init)
+        stack = (await s).compactMap(StackItem.init)
+        health = (await h).first.flatMap(Health.init)
+    }
+
+    /// The one-line answer to "why is this Mac slow", worst cause first.
+    var verdict: (title: String, detail: String) {
+        guard let h = health else { return ("Checking this Mac…", "") }
+        let detail = "\(size(h.swapKB)) swap, load \(h.load.formatted(.number.precision(.fractionLength(1)))) on \(h.cores) cores, \(h.freePercent)% of memory free"
+        if h.swapKB > h.ramKB { return ("This Mac is out of memory", detail) }
+        if h.load > Double(h.cores) * overloadPerCore { return ("This Mac is overloaded", detail) }
+        if freeKB < lowDiskKB { return ("The disk is almost full", detail) }
+        return ("This Mac is running fine", detail)
+    }
+
+    func stop(_ items: [StackItem]) async {
+        activityProblem = nil
+        for item in items { await signal(item.kind, item.ref) }
+        await refreshActivity()
+    }
+
+    /// Apps get a normal Quit so they can ask about unsaved work; anything else is told to terminate.
+    func quit(_ proc: Proc) async {
+        activityProblem = nil
+        let apps = proc.pids.compactMap { NSRunningApplication(processIdentifier: $0) }.filter { $0.activationPolicy == .regular }
+        if apps.isEmpty { await signal("pids", proc.pids.map(String.init).joined(separator: " ")) }
+        if !apps.filter({ !$0.terminate() }).isEmpty { activityProblem = "\(proc.name) did not accept the request to quit." }
+        await refreshActivity()
+    }
+
+    private func signal(_ kind: String, _ ref: String) async {
+        let r = await shell.run("/bin/bash", [shell.script, "stop", kind, ref])
+        if !r.ok { activityProblem = r.out.trimmingCharacters(in: .whitespacesAndNewlines) }
     }
 }
