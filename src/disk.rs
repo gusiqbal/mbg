@@ -13,12 +13,14 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, SystemTime};
 
-/// Measured on 12 cores: more threads than this finish no sooner and only burn CPU inside the kernel.
+/// Measured on 12 cores: for the junk folders and for deleting, more threads than this finish no sooner
+/// and only burn CPU inside the kernel.
 const MAX_THREADS: usize = 6;
+/// The whole home folder is too big to stay in memory, so its threads mostly wait for the disk.
+const TREE_THREADS: usize = 16;
 
 /// Runs `work` on every task, and on every task that work adds, until none are left.
-fn pool<T: Send>(seed: Vec<T>, work: impl Fn(T, &mut Vec<T>) + Sync) {
-    let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).min(MAX_THREADS);
+fn pool<T: Send>(threads: usize, seed: Vec<T>, work: impl Fn(T, &mut Vec<T>) + Sync) {
     let state = Mutex::new((seed, 0usize)); // waiting tasks, workers busy with one
     let wake = Condvar::new();
     let worker = || {
@@ -182,7 +184,7 @@ pub fn measure(groups: &[Vec<PathBuf>], done: impl Fn(usize, u64) + Sync) {
         needs.push((AtomicUsize::new(all.len()), all));
     }
     let seed = paths.iter().enumerate().map(|(root, p)| Task { path: p.to_path_buf(), dev: None, root }).collect();
-    pool(seed, |t, found| {
+    pool(MAX_THREADS, seed, |t, found| {
         let root = &roots[t.root];
         let mut bytes = 0;
         match open_dir(&t.path) {
@@ -227,23 +229,96 @@ pub fn sized(paths: Vec<PathBuf>) -> Vec<(u64, PathBuf)> {
 
 const BUILD_DIRS: [&str; 5] = ["node_modules", ".next", "dist", "build", "target"];
 
-/// Build folders under `root` that were last changed more than `days` ago. Never looks inside a build folder.
-pub fn old_build_dirs(root: &Path, days: u64) -> Vec<PathBuf> {
+/// A folder being added up. Its total goes to the folder it is in once everything inside is read.
+struct Sum {
+    path: PathBuf,
+    parent: Option<Arc<Sum>>,
+    dev: c_int,
+    bytes: AtomicU64,
+    left: AtomicUsize, // itself and its sub-folders that are not finished
+    linked: Arc<Mutex<HashSet<u64>>>,
+}
+
+impl Sum {
+    fn new(path: PathBuf, dev: c_int) -> Arc<Sum> {
+        Arc::new(Sum { path, parent: None, dev, bytes: AtomicU64::new(0), left: AtomicUsize::new(1), linked: Arc::default() })
+    }
+
+    /// Reads one folder and hands its sub-folders to `add`. Calls `report(path, kb)` for the outermost
+    /// folder, and for files and folders inside it from `inner` KB up, contents before their folder.
+    fn read(self: Arc<Sum>, inner: u64, mut add: impl FnMut(Arc<Sum>), report: &impl Fn(&Path, u64)) {
+        if let Some((fd, _)) = open_dir(&self.path).ok().filter(|(_, st)| st.st_dev == self.dev) {
+            let mut bytes = 0;
+            let _ = each(&fd, |name, a| {
+                if a.dir {
+                    self.left.fetch_add(1, SeqCst);
+                    let (parent, linked) = (Some(self.clone()), self.linked.clone());
+                    add(Arc::new(Sum { path: child(&self.path, name), parent, dev: self.dev, bytes: AtomicU64::new(0), left: AtomicUsize::new(1), linked }));
+                } else if a.links < 2 || self.linked.lock().unwrap().insert(a.ino) {
+                    bytes += a.bytes;
+                    let kb = a.bytes.div_ceil(1024);
+                    if kb >= inner {
+                        report(&child(&self.path, name), kb);
+                    }
+                }
+            });
+            self.bytes.fetch_add(bytes, SeqCst);
+        }
+        let mut node = self;
+        while node.left.fetch_sub(1, SeqCst) == 1 {
+            let bytes = node.bytes.load(SeqCst);
+            let kb = bytes.div_ceil(1024);
+            if node.parent.is_none() || kb >= inner {
+                report(&node.path, kb);
+            }
+            let Some(parent) = &node.parent else { break };
+            parent.bytes.fetch_add(bytes, SeqCst);
+            node = parent.clone();
+        }
+    }
+}
+
+/// Smaller things inside the folders that `tree` measures are not listed, only counted.
+pub const TREE_KB: u64 = 1024;
+
+/// Measures everything directly in `dir`, and reports what is inside it at any depth from TREE_KB up.
+/// A folder is reported when it is finished, after everything in it.
+pub fn tree(dir: &Path, report: impl Fn(&Path, u64) + Sync) {
+    let mut seed = Vec::new();
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        match entry.metadata() {
+            Ok(m) if m.is_dir() => seed.push(Sum::new(entry.path(), m.dev() as c_int)),
+            Ok(m) => report(&entry.path(), (m.blocks() * 512).div_ceil(1024)),
+            Err(_) => {}
+        }
+    }
+    pool(TREE_THREADS, seed, |sum, found| sum.read(TREE_KB, |s| found.push(s), &report));
+}
+
+/// Finds build folders under `root` that were last changed more than `days` ago and reports each with
+/// its size as soon as it is measured. Never looks for more inside a build folder.
+pub fn old_build_dirs(root: &Path, days: u64, report: impl Fn(&Path, u64) + Sync) {
+    enum Task {
+        Look(PathBuf),
+        Measure(Arc<Sum>),
+    }
     let limit = SystemTime::now() - Duration::from_secs(days * 86400);
     let limit = limit.duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
-    let hits = Mutex::new(Vec::new());
-    pool(vec![root.to_path_buf()], |dir, found| {
-        let Ok((fd, _)) = open_dir(&dir) else { return };
+    pool(MAX_THREADS, vec![Task::Look(root.to_path_buf())], |task, found| {
+        let dir = match task {
+            Task::Measure(sum) => return sum.read(u64::MAX, |s| found.push(Task::Measure(s)), &report),
+            Task::Look(dir) => dir,
+        };
+        let Ok((fd, st)) = open_dir(&dir) else { return };
         let _ = each(&fd, |name, a| {
             if !a.dir {
             } else if !BUILD_DIRS.iter().any(|b| b.as_bytes() == name.to_bytes()) {
-                found.push(child(&dir, name));
+                found.push(Task::Look(child(&dir, name)));
             } else if a.mtime < limit {
-                hits.lock().unwrap().push(child(&dir, name));
+                found.push(Task::Measure(Sum::new(child(&dir, name), st.st_dev)));
             }
         });
     });
-    hits.into_inner().unwrap()
 }
 
 /// Whether `path` is the home folder or a folder it is in. Compared by inode, so any spelling counts.
@@ -278,7 +353,7 @@ pub fn remove(paths: &[PathBuf], home: &Path) -> Vec<String> {
             Err(e) => fail(path, e),
         }
     }
-    pool(seed, |node: Arc<Node>, found| {
+    pool(MAX_THREADS, seed, |node: Arc<Node>, found| {
         let empty = || -> Result<()> {
             let (fd, st) = open_dir(&node.path)?;
             if st.st_dev != node.dev {
@@ -390,9 +465,37 @@ mod tests {
         for d in ["old/node_modules/pkg/dist", "old/node_modules", "old/src", "deep/er/target"] {
             assert!(Command::new("touch").args(["-t", "202001010000"]).arg(t.0.join(d)).status().unwrap().success());
         }
-        let mut hits = old_build_dirs(&t.0, 30);
+        t.file("old/node_modules/pkg/big", 300_000);
+        assert!(Command::new("touch").args(["-t", "202001010000"]).arg(t.0.join("old/node_modules")).status().unwrap().success());
+        let hits = Mutex::new(Vec::new());
+        old_build_dirs(&t.0, 30, |p, kb| hits.lock().unwrap().push((p.to_path_buf(), kb)));
+        let mut hits = hits.into_inner().unwrap();
         hits.sort();
-        assert_eq!(hits, [t.0.join("deep/er/target"), t.0.join("old/node_modules")]);
+        let want = ["deep/er/target", "old/node_modules"].map(|d| t.0.join(d));
+        assert_eq!(hits, want.map(|p| (p.clone(), du(&[&p]))));
+    }
+
+    #[test]
+    fn tree_reports_every_big_folder_once_after_its_contents() {
+        let t = Temp::new("tree");
+        for i in 0..400 {
+            t.file(&format!("a/many/{}/{i}", i % 20), 9_000);
+        }
+        t.file("a/deep/er/big", 3 << 20);
+        t.file("a/deep/tiny", 10);
+        t.file("small/f", 10);
+        t.file("loose", 10);
+        let seen = Mutex::new(Vec::new());
+        tree(&t.0, |p, kb| seen.lock().unwrap().push((p.to_path_buf(), kb)));
+        let seen = seen.into_inner().unwrap();
+        let mut names: Vec<_> = seen.iter().map(|s| s.0.strip_prefix(&t.0).unwrap().to_str().unwrap()).collect();
+        let at = |n: &str| names.iter().position(|x| *x == n).unwrap();
+        assert!(at("a/deep/er/big") < at("a/deep/er") && at("a/deep/er") < at("a/deep") && at("a/deep") < at("a") && at("a/many") < at("a"));
+        names.sort();
+        assert_eq!(names, ["a", "a/deep", "a/deep/er", "a/deep/er/big", "a/many", "loose", "small"]);
+        for (path, kb) in &seen {
+            assert_eq!(*kb, du(&[path]), "{path:?}");
+        }
     }
 
     /// Only asks the question; nothing here is handed to `remove`.

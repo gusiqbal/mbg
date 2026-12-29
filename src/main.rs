@@ -4,7 +4,7 @@ mod activity;
 mod disk;
 mod tui;
 
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::process::{exit, Command};
 use std::sync::Mutex;
@@ -15,7 +15,9 @@ const USAGE: &str = "usage: mbg [COMMAND]
   clean KEY|all     clean one or every item, asking first
   items [KEY]       key, KB, paths, command
   top [DIR]         KB, path of the 20 largest things in a folder
-  old [ROOT [DAYS]] KB, path of build folders not touched for DAYS (30)
+  tree [DIR]        KB, path of everything in a folder, and of what is 1 MB or more deeper down,
+                    as soon as each is measured
+  old [ROOT [DAYS]] KB, path of build folders not touched for DAYS (30), as soon as each is measured
   procs|stack|sys   what is running and how loaded the Mac is
   stop KIND REF     end one thing that stack or procs listed
   rm PATH...        delete for good, without asking";
@@ -141,10 +143,25 @@ fn largest(dir: &Path) -> Vec<(u64, PathBuf)> {
 }
 
 /// Build folders of 10 MB or more that were not touched for `days`.
-fn stale(root: &Path, days: u64) -> Vec<(u64, PathBuf)> {
-    let mut rows = disk::sized(disk::old_build_dirs(root, days));
-    rows.retain(|r| r.0 >= 10240);
-    rows
+fn stale(root: &Path, days: u64, report: impl Fn(&Path, u64) + Sync) {
+    disk::old_build_dirs(root, days, |path, kb| {
+        if kb >= 10240 {
+            report(path, kb);
+        }
+    });
+}
+
+/// Prints everything `tree` finds. Written out whenever something directly in `dir` is finished,
+/// so the app can show it, and not for each of the many lines below that.
+fn print_tree(dir: &Path) {
+    let out = Mutex::new(BufWriter::new(std::io::stdout()));
+    disk::tree(dir, |path, kb| {
+        let mut out = out.lock().unwrap();
+        let _ = writeln!(out, "{kb}\t{}", path.display());
+        if path.parent() == Some(dir) {
+            let _ = out.flush();
+        }
+    });
 }
 
 fn main() {
@@ -173,8 +190,9 @@ fn main() {
             });
         }
         ["top", ref a @ ..] if a.len() < 2 => list(largest(&dir(1, home.clone()))),
+        ["tree", ref a @ ..] if a.len() < 2 => print_tree(&dir(1, home.clone())),
         ["old", ref a @ ..] if a.len() < 3 => match a.get(1).unwrap_or(&"30").parse() {
-            Ok(days) => list(stale(&dir(1, home.join("udd")), days)),
+            Ok(days) => stale(&dir(1, home.join("udd")), days, |path, kb| println!("{kb}\t{}", path.display())),
             Err(_) => fail(format!("not a number of days: {}", a[1])),
         },
         ["procs"] => activity::procs(),

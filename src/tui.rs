@@ -1,9 +1,11 @@
 //! The interactive menu: arrow-key lists drawn with plain escape codes.
 use crate::{disk, largest, run, stale, ITEMS};
+use std::collections::HashMap;
 use std::io::{stdin, stdout, Read, Write};
 use std::mem::zeroed;
 use std::path::{Path, PathBuf};
 use std::process::{exit, Command};
+use std::sync::Mutex;
 
 const B: &str = "\x1b[1m";
 const D: &str = "\x1b[2m";
@@ -175,7 +177,7 @@ pub fn main_menu(home: &Path) {
         }
         match pick(&header, false, &choices) {
             Pick::Chosen(c) if c[0] == 0 => clean_menu(home),
-            Pick::Chosen(c) if c[0] == 1 => _ = browse(home),
+            Pick::Chosen(c) if c[0] == 1 => browse_home(home),
             Pick::Chosen(c) if c[0] == 2 => stale_menu(home),
             _ => return,
         }
@@ -213,11 +215,39 @@ fn clean_menu(home: &Path) {
     }
 }
 
+type Rows = Vec<(u64, PathBuf)>;
+
+fn sort(rows: &mut Rows) {
+    rows.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+}
+
+/// Measures the home folder once, then lets the user walk through it.
+fn browse_home(home: &Path) {
+    say(&format!("{CLS}{B}largest in {}{R} (scanning...)\n\n", home.display()));
+    let folders = Mutex::new(HashMap::<PathBuf, Rows>::new());
+    disk::tree(home, |path, kb| {
+        let parent = path.parent().unwrap_or(home);
+        folders.lock().unwrap().entry(parent.to_path_buf()).or_default().push((kb, path.to_path_buf()));
+        if parent == home {
+            say(&format!("\r\x1b[K{D}{:>8}  {}{R}", human(kb), path.file_name().unwrap_or_default().to_string_lossy()));
+        }
+    });
+    let mut folders = folders.into_inner().unwrap();
+    folders.values_mut().for_each(sort);
+    browse(home, None, &folders);
+}
+
 /// Drill-down: enter opens a folder, b goes up, q returns to the main menu (false).
-fn browse(dir: &Path) -> bool {
-    let header = format!("{B}largest in {}{R}", dir.display());
-    say(&format!("{CLS}{header} (top 20, scanning...)"));
-    let found = largest(dir);
+fn browse(dir: &Path, total: Option<u64>, folders: &HashMap<PathBuf, Rows>) -> bool {
+    let mut header = format!("{B}largest in {}{R}", dir.display());
+    // a folder without a single big thing in it is not in the list; it is small enough to read now
+    let mut found = folders.get(dir).cloned().unwrap_or_else(|| largest(dir));
+    let total = total.unwrap_or(found.iter().map(|f| f.0).sum());
+    found.truncate(20);
+    let rest = total.saturating_sub(found.iter().map(|f| f.0).sum());
+    if rest >= disk::TREE_KB {
+        header += &format!("\n{D}everything else here: {}{R}", human(rest));
+    }
     if found.is_empty() {
         ask("\n\nempty\n[enter] ");
         return true;
@@ -227,8 +257,8 @@ fn browse(dir: &Path) -> bool {
     loop {
         match pick(&header, false, &rows) {
             Pick::Chosen(c) => {
-                let path = &found[c[0]].1;
-                if path.is_dir() && !browse(path) {
+                let (kb, path) = &found[c[0]];
+                if path.is_dir() && !browse(path, Some(*kb), folders) {
                     return false;
                 }
             }
@@ -247,7 +277,10 @@ fn stale_menu(home: &Path) {
     };
     let header = format!("{B}build dirs untouched >30 days under {}{R}", root.display());
     say(&format!("{CLS}{header} (scanning...)"));
-    let found = stale(&root, 30);
+    let found = Mutex::new(Vec::new());
+    stale(&root, 30, |path, kb| found.lock().unwrap().push((kb, path.to_path_buf())));
+    let mut found: Rows = found.into_inner().unwrap();
+    sort(&mut found);
     if found.is_empty() {
         ask("\n\nnothing stale\n[enter] ");
         return;

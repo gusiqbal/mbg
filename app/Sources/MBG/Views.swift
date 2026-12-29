@@ -414,9 +414,16 @@ struct StepRow: View {
 struct LargeView: View {
     @EnvironmentObject var m: Model
     @State private var dir = ""
-    @State private var items: [Sized] = []
     @State private var picked: String?
     @State private var loading = false
+
+    private var items: [Sized] { Array(m.inside(current).prefix(20)) }
+
+    /// What is in this folder but not in the list.
+    private var restKB: Int {
+        let all = m.folderKB(current) ?? m.inside(current).reduce(0) { $0 + $1.kb }
+        return max(0, all - items.reduce(0) { $0 + $1.kb })
+    }
 
     private var current: String { dir.isEmpty ? m.home : dir }
 
@@ -438,17 +445,20 @@ struct LargeView: View {
                     if crumb.path == current { Text(name).fontWeight(.semibold) } else { Button(name) { dir = crumb.path }.buttonStyle(.link) }
                 }
                 Spacer()
-                if loading { ProgressView().controlSize(.small) }
+                if loading {
+                    Text("Still measuring folders…").foregroundStyle(.secondary)
+                    ProgressView().controlSize(.small)
+                }
             }
             VStack(spacing: 2) { ForEach(items) { row($0) } }
             if !loading && items.isEmpty { Text("This folder is empty.").foregroundStyle(.secondary) }
+            if !loading && restKB >= 1024 { Text("Everything else in this folder adds up to \(size(restKB)).").foregroundStyle(.secondary) }
         }
         .task(id: "\(current)|\(m.generation)") {
             loading = true
-            let found = await m.top(current)
+            await m.open(current)
             if Task.isCancelled { return }
-            items = found
-            picked = found.first?.path
+            if !items.contains(where: { $0.path == picked }) { picked = items.first?.path }
             loading = false
         }
     }
@@ -529,7 +539,10 @@ struct OldView: View {
                     }
                     .fixedSize()
                     Spacer()
-                    if loading { ProgressView().controlSize(.small) }
+                    if loading {
+                        Text("Still searching…").foregroundStyle(.secondary)
+                        ProgressView().controlSize(.small)
+                    }
                 }
                 .controlSize(.large)
                 if let failure { Text(failure).caption() }

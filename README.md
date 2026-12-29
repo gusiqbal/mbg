@@ -19,12 +19,13 @@ Every deletion asks for confirmation. On start it warns when OneDrive logs excee
 
 ## How it is built
 
-A Rust binary with one dependency (`libc`). `./mbg` is a launcher that builds it when it is missing or older than the source. Folders are read with `getattrlistbulk` and deleted by up to 6 threads; sizes match `du -xsk`.
+A Rust binary with one dependency (`libc`). `./mbg` is a launcher that builds it when it is missing or older than the source. Folders are read with `getattrlistbulk` and deleted by 6 threads, or read by 16 for the whole home folder; sizes match `du -xsk`. The home folder is measured once with everything inside it, so opening a folder in the list does not read the disk again.
 
 | 12-core Mac, busy with other work | bash + `du` / `rm` | Rust |
 |---|---|---|
 | Sizes of all items (about 900,000 files) | 38 s | 7 s |
-| Largest folders in home | 115 s | 26 s |
+| Largest folders in home (about 2.8 million items) | 115 s | 15 to 23 s, first rows at once |
+| Opening a folder in that list | a new scan | at once |
 | Stale build dirs | 38 s | 6 to 10 s |
 | Deleting 75,000 files | 7 s | 2 s |
 

@@ -63,6 +63,14 @@ private let overloadPerCore = 2.0      // 1-minute load per core above which the
 struct Sized: Identifiable {
     let kb: Int, path: String
     var id: String { path }
+
+    init(kb: Int, path: String) { self.kb = kb; self.path = path }
+
+    init?(_ line: String) {
+        let f = line.split(separator: "\t", maxSplits: 1)
+        guard f.count == 2, let kb = Int(f[0]) else { return nil }
+        self.init(kb: kb, path: String(f[1]))
+    }
 }
 
 struct Step: Identifiable {
@@ -143,12 +151,24 @@ struct Shell: Sendable {
         await run(tool, args).out.split(separator: "\n").map(String.init)
     }
 
-    /// Lines of `mbg items` as the tool prints them, so sizes appear one by one.
-    func items() -> AsyncLineSequence<FileHandle.AsyncBytes>? {
-        let p = process(tool, ["items"]), pipe = Pipe()
+    /// Lines of a slow command as the tool prints them, in batches. Cancelling the task that reads them stops the tool.
+    func stream(_ args: String...) -> AsyncStream<[String]>? {
+        let p = process(tool, args), pipe = Pipe()
         p.standardOutput = pipe; p.standardError = FileHandle.nullDevice
         guard (try? p.run()) != nil else { return nil }
-        return pipe.fileHandleForReading.bytes.lines
+        return AsyncStream { batches in
+            batches.onTermination = { _ in if p.isRunning { p.terminate() } }
+            Task.detached {
+                var rest = Data()
+                while case let data = pipe.fileHandleForReading.availableData, !data.isEmpty {
+                    rest += data
+                    guard let end = rest.lastIndex(of: UInt8(ascii: "\n")) else { continue }
+                    batches.yield(String(decoding: rest[..<end], as: UTF8.self).split(separator: "\n").map(String.init))
+                    rest = Data(rest[(end + 1)...])
+                }
+                batches.finish()
+            }
+        }
     }
 }
 
@@ -166,7 +186,9 @@ struct Shell: Sendable {
     @Published var steps: [Step]?   // nil while choosing; set while cleaning and on the result screen
     @Published var finished = false
     @Published var stopping = false
-    @Published var old: [Sized]?    // nil until the Old builds tab has scanned
+    @Published var old: [Sized]?    // biggest first; nil until the Old builds tab has scanned
+    @Published private var folders: [String: [Sized]] = [:]        // what the home scan found in each folder, biggest first
+    @Published private var smallFolders: [String: [Sized]] = [:]   // folders the home scan lists nothing for
     @Published var problem: String?   // shown in place of the headline when a scan cannot run
     @Published var freeKB = 0
     @Published var totalKB = 0
@@ -181,10 +203,11 @@ struct Shell: Sendable {
     private var order: [String] = []
     private var started = false
     private var refreshing = false
-    // One run per folder list: switching tabs must not start a second scan while the first is still going.
-    // ponytail: a superseded scan is left to finish; keep its Process and kill it if rescans ever pile up
-    private var tops: [String: Task<[Sized], Never>] = [:]
-    private var oldTask: (query: String, task: Task<[Sized], Never>)?
+    // One run per list: switching tabs must not start a second scan while the first is still going.
+    private var homeScan: Task<Void, Never>?
+    private var homeMeasured = false   // `folders` is a complete scan, maybe from before the last clean
+    private var oldScan: Task<Void, Never>?
+    private var oldQuery = ""
 
     init(shell: Shell? = nil) {
         let env = ProcessInfo.processInfo.environment
@@ -203,7 +226,7 @@ struct Shell: Sendable {
 
     func scan() async {
         guard !scanning else { return }
-        guard FileManager.default.isExecutableFile(atPath: shell.tool), let lines = shell.items() else {
+        guard FileManager.default.isExecutableFile(atPath: shell.tool), let batches = shell.stream("items") else {
             problem = "The mbg tool is missing"
             return
         }
@@ -211,7 +234,7 @@ struct Shell: Sendable {
         defer { scanning = false }
         problem = nil
         diskChanged()
-        do { for try await line in lines { store(line) } } catch { problem = "The scan stopped: \(error.localizedDescription)" }
+        for await lines in batches { lines.forEach(store) }
     }
 
     private func store(_ line: String) {
@@ -220,10 +243,14 @@ struct Shell: Sendable {
         entries[e.key] = e
     }
 
-    /// Call when files were removed or a scan starts: forgets the folder lists and re-reads free space.
+    /// Call when files were removed or a scan starts: the folder lists are measured again when next shown,
+    /// and free space is read again.
     func diskChanged() {
         generation += 1
-        tops = [:]; oldTask = nil
+        homeScan?.cancel(); homeScan = nil
+        if !homeMeasured { folders = [:] }
+        smallFolders = [:]
+        oldScan?.cancel(); oldScan = nil
         do {
             let v = try URL(fileURLWithPath: home).resourceValues(forKeys: [.volumeTotalCapacityKey, .volumeAvailableCapacityForImportantUsageKey])
             totalKB = (v.volumeTotalCapacity ?? 0) / 1024
@@ -304,27 +331,64 @@ struct Shell: Sendable {
 
     // MARK: Folder lists
 
-    func top(_ dir: String) async -> [Sized] {
-        let task = tops[dir] ?? Task { sized(await shell.mbg("top", dir)) }
-        tops[dir] = task
-        return await task.value
+    /// What is in a folder, biggest first, as far as it has been measured.
+    func inside(_ dir: String) -> [Sized] { folders[dir] ?? smallFolders[dir] ?? [] }
+
+    /// Makes sure `inside(dir)` is filled in. The home folder is measured once, with everything inside it,
+    /// so a folder that is already listed opens without waiting.
+    func open(_ dir: String) async {
+        let scan = homeScan ?? Task { await measureHome() }
+        homeScan = scan
+        if homeMeasured || folderKB(dir) == nil { await scan.value }
+        guard folders[dir] == nil, smallFolders[dir] == nil, !Task.isCancelled else { return }
+        // nothing in it is big enough for the home scan to list, so it is quick to read by itself
+        let now = generation, small = biggestFirst((await shell.mbg("top", dir)).compactMap(Sized.init))
+        if now == generation { smallFolders[dir] = small }
+    }
+
+    /// The first scan shows folders as they are finished; a later one replaces the old list when it is complete.
+    private func measureHome() async {
+        guard let batches = shell.stream("tree", home) else { return }
+        var found: [String: [Sized]] = [:]
+        for await lines in batches {
+            let new = Dictionary(grouping: lines.compactMap(Sized.init)) { ($0.path as NSString).deletingLastPathComponent }
+            for (dir, items) in new { found[dir] = biggestFirst((found[dir] ?? []) + items) }
+            if !homeMeasured && !Task.isCancelled { folders = found }
+        }
+        if Task.isCancelled { return }
+        folders = found
+        homeMeasured = true
+    }
+
+    /// Size of a folder inside home, once it has been measured.
+    func folderKB(_ dir: String) -> Int? {
+        folders[(dir as NSString).deletingLastPathComponent]?.first { $0.path == dir }?.kb
     }
 
     func findOld(root: String, days: Int) async {
         let query = "\(root)|\(days)"
-        let task = oldTask?.query == query ? oldTask!.task : Task { sized(await shell.mbg("old", root, String(days))) }
-        oldTask = (query, task)
-        let found = await task.value
-        if oldTask?.task == task { old = found }   // a newer search wins
+        if oldScan == nil || oldQuery != query {
+            oldScan?.cancel()
+            if oldQuery != query { old = nil }   // the same search again keeps its list until the new one is complete
+            oldQuery = query
+            oldScan = Task { await searchOld(root, days) }
+        }
+        await oldScan?.value
     }
 
-    private func sized(_ lines: [String]) -> [Sized] {
-        lines.compactMap { line in
-            let f = line.split(separator: "\t", maxSplits: 1)
-            guard f.count == 2, let kb = Int(f[0]) else { return nil }
-            return Sized(kb: kb, path: String(f[1]))
+    private func searchOld(_ root: String, _ days: Int) async {
+        let first = old == nil
+        var found: [Sized] = []
+        if let batches = shell.stream("old", root, String(days)) {
+            for await lines in batches {
+                found = biggestFirst(found + lines.compactMap(Sized.init))
+                if first && !Task.isCancelled { old = found }
+            }
         }
+        if !Task.isCancelled { old = found }
     }
+
+    private func biggestFirst(_ items: [Sized]) -> [Sized] { items.sorted { $0.kb > $1.kb } }
 
     // MARK: Activity
 
