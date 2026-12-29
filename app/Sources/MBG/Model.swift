@@ -12,7 +12,7 @@ struct Entry {
     }
 }
 
-/// What the app shows for one or more script items.
+/// What the app shows for one or more of the tool's items.
 struct Row: Identifiable {
     let name: String, keys: [String]
     var note = "", warn = false
@@ -24,7 +24,7 @@ struct Group: Identifiable {
     var id: String { name }
 }
 
-/// Plain-language names for the script's keys. The script stays the source of paths and commands.
+/// Plain-language names for the tool's keys. The tool stays the source of paths and commands.
 let catalog = [
     Group(name: "Build caches", desc: "Rebuilt or downloaded again the next time you build.", rows: [
         Row(name: "Go build cache", keys: ["go-build"]),
@@ -108,9 +108,9 @@ struct Health {
     }
 }
 
-/// Runs the bundled `mbg` script and the clean commands it lists.
+/// Runs the bundled `mbg` tool and the clean commands it lists.
 struct Shell: Sendable {
-    let script: String
+    let tool: String
     var env: [String: String]
 
     private func process(_ exe: String, _ args: [String]) -> Process {
@@ -132,15 +132,20 @@ struct Shell: Sendable {
         }.value
     }
 
-    func bash(_ cmd: String) async -> (ok: Bool, out: String) { await run("/bin/bash", ["-c", cmd]) }
-
-    func mbg(_ args: String...) async -> [String] {
-        await run("/bin/bash", [script] + args).out.split(separator: "\n").map(String.init)
+    /// Runs a clean command as it was shown. The `mbg rm` in it is the bundled tool, whatever else is on PATH.
+    func bash(_ cmd: String) async -> (ok: Bool, out: String) {
+        var shell = self
+        shell.env["PATH"] = (tool as NSString).deletingLastPathComponent + ":" + (env["PATH"] ?? "")
+        return await shell.run("/bin/bash", ["-c", cmd])
     }
 
-    /// Lines of `mbg items` as the script prints them, so sizes appear one by one.
+    func mbg(_ args: String...) async -> [String] {
+        await run(tool, args).out.split(separator: "\n").map(String.init)
+    }
+
+    /// Lines of `mbg items` as the tool prints them, so sizes appear one by one.
     func items() -> AsyncLineSequence<FileHandle.AsyncBytes>? {
-        let p = process("/bin/bash", [script, "items"]), pipe = Pipe()
+        let p = process(tool, ["items"]), pipe = Pipe()
         p.standardOutput = pipe; p.standardError = FileHandle.nullDevice
         guard (try? p.run()) != nil else { return nil }
         return pipe.fileHandleForReading.bytes.lines
@@ -176,14 +181,14 @@ struct Shell: Sendable {
     private var order: [String] = []
     private var started = false
     private var refreshing = false
-    // One run per folder list: switching tabs must not start a second du while the first is still going.
-    // ponytail: a superseded du is left to finish; keep its Process and kill it if rescans ever pile up
+    // One run per folder list: switching tabs must not start a second scan while the first is still going.
+    // ponytail: a superseded scan is left to finish; keep its Process and kill it if rescans ever pile up
     private var tops: [String: Task<[Sized], Never>] = [:]
     private var oldTask: (query: String, task: Task<[Sized], Never>)?
 
     init(shell: Shell? = nil) {
         let env = ProcessInfo.processInfo.environment
-        self.shell = shell ?? Shell(script: Bundle.main.path(forResource: "mbg", ofType: nil) ?? env["MBG_SCRIPT"] ?? "", env: env)
+        self.shell = shell ?? Shell(tool: Bundle.main.path(forResource: "mbg", ofType: nil) ?? env["MBG_TOOL"] ?? "", env: env)
         home = self.shell.env["HOME"] ?? NSHomeDirectory()
     }
 
@@ -198,8 +203,8 @@ struct Shell: Sendable {
 
     func scan() async {
         guard !scanning else { return }
-        guard FileManager.default.fileExists(atPath: shell.script), let lines = shell.items() else {
-            problem = "The mbg script is missing"
+        guard FileManager.default.isExecutableFile(atPath: shell.tool), let lines = shell.items() else {
+            problem = "The mbg tool is missing"
             return
         }
         scanning = true
@@ -228,14 +233,14 @@ struct Shell: Sendable {
 
     // MARK: Rows
 
-    /// The catalog, plus any script item the app has no name for yet.
+    /// The catalog, plus any item the app has no name for yet.
     var groups: [Group] {
         let named = Set(catalog.flatMap { $0.rows.flatMap(\.keys) })
         let extra = order.filter { !named.contains($0) }.map { Row(name: $0, keys: [$0]) }
         return extra.isEmpty ? catalog : catalog + [Group(name: "Other", desc: "Items the command-line tool also cleans.", rows: extra)]
     }
 
-    /// "Other app caches" is the script's user-caches without the folders that have their own row,
+    /// "Other app caches" is the tool's user-caches without the folders that have their own row,
     /// so nothing is counted twice and ticking it leaves those folders alone.
     private func ownRows(inside row: Row) -> [Entry] {
         guard row.id == "user-caches", let dir = entries[row.id]?.paths.first else { return [] }
@@ -250,7 +255,7 @@ struct Shell: Sendable {
         let keep = ownRows(inside: row).flatMap(\.paths)
         guard !keep.isEmpty, let dir = entries[row.id]?.paths.first else { return row.keys.compactMap { entries[$0]?.cmd } }
         let skip = keep.map { "! -path '\($0)'" }.joined(separator: " ")
-        return ["find '\(dir)' -mindepth 1 -maxdepth 1 ! -name '.*' \(skip) -exec rm -rf {} +"]
+        return ["find '\(dir)' -mindepth 1 -maxdepth 1 ! -name '.*' \(skip) -exec mbg rm {} +"]
     }
 
     /// Rows worth showing, biggest first.
@@ -359,7 +364,7 @@ struct Shell: Sendable {
     }
 
     private func signal(_ kind: String, _ ref: String) async {
-        let r = await shell.run("/bin/bash", [shell.script, "stop", kind, ref])
+        let r = await shell.run(shell.tool, ["stop", kind, ref])
         if !r.ok { activityProblem = r.out.trimmingCharacters(in: .whitespacesAndNewlines) }
     }
 }

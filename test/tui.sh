@@ -1,7 +1,9 @@
 #!/bin/bash
 # Drives the menus with expect against a throwaway HOME, so nothing real is scanned or deleted.
 set -eu
-MBG=$(cd "$(dirname "$0")/.." && pwd)/mbg
+R=$(cd "$(dirname "$0")/.." && pwd)
+cargo build --release --quiet --manifest-path "$R/Cargo.toml"   # with the real HOME: cargo keeps its files there
+MBG=$R/mbg
 T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
 H=$T/home
 mkdir -p "$H/Library/Logs/OneDrive" "$H/Library/Application Support/Claude/vm_bundles" \
@@ -18,7 +20,7 @@ lassign $argv H MBG rows
 set stty_init "rows $rows cols 120"
 proc fail {m} { puts "\nFAIL: $m"; exit 1 }
 set down "\033\[B"; set right "\033\[C"
-spawn env HOME=$H TERM=xterm-256color /bin/bash $MBG
+spawn env HOME=$H TERM=xterm-256color $MBG
 expect "Mac Bin Gone" {} timeout {fail banner}
 if {$rows < 20} {
   send "\r"; expect "1-7 of 18" {} timeout {fail list}
@@ -49,7 +51,7 @@ expect -ex "\033\[2m" {} timeout {fail "stale footer lost its dim colour (a loca
 send " "; sleep 0.2; send "\r"
 expect "rm -rf" {} timeout {fail stale-confirm}
 send "y\r"; expect "done" {} timeout {fail stale-done}
-expect { "rm -rf" {fail "asked for an unticked dir"} "kembali" {} }
+expect "rm -rf" {fail "asked for an unticked dir"} "kembali" {} timeout {fail stale-end}
 send "\r"; expect "Mac Bin Gone" {} timeout {fail back-main}
 send "q"; expect eof
 EOF
@@ -60,5 +62,5 @@ gone() { [ ! -e "$H/$1" ] || { echo "FAIL: $1 should be deleted"; exit 1; }; }
 kept() { [ -e "$H/$1" ] || { echo "FAIL: $1 should be kept"; exit 1; }; }
 gone "Library/Logs/OneDrive/x.log"; kept "Library/Application Support/Claude/vm_bundles/keep.img"
 gone "proj/app/node_modules"; kept "proj/app2/dist"; kept "big/inner/f"
-HOME=$H /bin/bash "$MBG" scan | grep -q $'\e' && { echo "FAIL: escape codes in scan output"; exit 1; }
+HOME=$H "$MBG" scan | grep -q $'\e' && { echo "FAIL: escape codes in scan output"; exit 1; }
 echo PASS

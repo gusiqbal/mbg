@@ -1,13 +1,14 @@
 #!/bin/bash
-# Builds "Mac Bin Gone.app" into app/build/, with the mbg script inside it.
+# Builds "Mac Bin Gone.app" into app/build/, with the mbg tool inside it.
 set -eu
 cd "$(dirname "$0")"
+cargo build --release --manifest-path ../Cargo.toml
 swift build -c release
 APP="build/Mac Bin Gone.app/Contents"
 rm -rf build
 mkdir -p "$APP/MacOS" "$APP/Resources"
 cp .build/release/MBG "$APP/MacOS/MBG"
-cp ../mbg AppIcon.icns "$APP/Resources/"
+cp ../target/release/mbg AppIcon.icns "$APP/Resources/"
 cat > "$APP/Info.plist" <<'EOF'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -17,7 +18,7 @@ cat > "$APP/Info.plist" <<'EOF'
   <key>CFBundleExecutable</key><string>MBG</string>
   <key>CFBundleIconFile</key><string>AppIcon</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>0.1.0</string>
+  <key>CFBundleShortVersionString</key><string>0.2.0</string>
   <key>LSMinimumSystemVersion</key><string>13.0</string>
   <key>NSHighResolutionCapable</key><true/>
 </dict></plist>

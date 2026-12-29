@@ -1,9 +1,9 @@
 {
   "name": "mac-bin-gone",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Interactive CLI to find and clean junk on macOS: caches, logs, build artefacts, simulators, Docker leftovers",
   "bin": { "mbg": "./mbg" },
-  "files": ["mbg"],
+  "files": ["mbg", "src", "Cargo.toml", "Cargo.lock"],
   "os": ["darwin"],
   "license": "MIT",
   "repository": "github:gusiqbal/mbg",

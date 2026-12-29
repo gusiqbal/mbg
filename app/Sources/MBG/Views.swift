@@ -511,7 +511,7 @@ struct OldView: View {
     @State private var loading = false
     @State private var failure: String?
 
-    private var folder: String { root.isEmpty ? m.home + "/udd" : root }   // the script's default root
+    private var folder: String { root.isEmpty ? m.home + "/udd" : root }   // the tool's default root
 
     var body: some View {
         let found = m.old ?? []

@@ -1,0 +1,16 @@
+[package]
+name = "mbg"
+version = "0.2.0"
+edition = "2021"
+description = "Find and clean junk on macOS"
+license = "MIT"
+repository = "https://github.com/gusiqbal/mbg"
+
+[dependencies]
+libc = "0.2"
+
+[profile.release]
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
