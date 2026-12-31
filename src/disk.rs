@@ -185,6 +185,9 @@ pub fn measure(groups: &[Vec<PathBuf>], done: impl Fn(usize, u64) + Sync) {
         let own = group.iter().filter_map(|p| paths.binary_search(&p).ok());
         let all: BTreeSet<usize> = own.flat_map(|r| std::iter::once(r).chain(nested[r].iter().copied())).collect();
         all.iter().for_each(|r| roots[*r].groups.push(g));
+        if all.is_empty() {
+            done(g, 0);
+        }
         needs.push((AtomicUsize::new(all.len()), all));
     }
     let seed = paths.iter().enumerate().map(|(root, p)| Task { path: p.to_path_buf(), dev: None, root }).collect();

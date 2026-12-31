@@ -3,8 +3,7 @@ import SwiftUI
 let accent = Color(red: 0.145, green: 0.388, blue: 0.922)
 let tinted = Color.primary.opacity(0.045)
 let muted = Color.primary.opacity(0.7)   // for text next to the main text; the system's secondary colour is too faint for small text
-private let warning = Color.orange.opacity(0.22)
-private let sizeColumn: CGFloat = 84
+let warning = Color.orange.opacity(0.22)
 
 func size(_ kb: Int) -> String {
     ByteCountFormatter.string(fromByteCount: Int64(kb) * 1024, countStyle: .file)
@@ -15,6 +14,24 @@ func memory(_ kb: Int) -> String {
     ByteCountFormatter.string(fromByteCount: Int64(kb) * 1024, countStyle: .memory)
 }
 
+/// The logo of AppIcon.svg on the pixels of an 18 pt picture at 2x, with fewer and larger pixels flying off.
+/// A template, so macOS draws it white or black to suit the menu bar.
+let menuBarIcon: NSImage = {
+    let svg = """
+    <svg xmlns="http://www.w3.org/2000/svg" width="36" height="36" viewBox="0 0 36 36">
+    <rect x="8" y="5" width="7" height="5" rx="2" fill="none" stroke="#000" stroke-width="2"/>
+    <rect x="1" y="8" width="20" height="3" rx="1.5"/>
+    <path fill-rule="evenodd" d="M3 13 H15 V16 H18 V19 H21 L20 32 a3 3 0 0 1 -3 3 H7 a3 3 0 0 1 -3 -3 Z M7 18 a1 1 0 0 1 2 0 V30 a1 1 0 0 1 -2 0 Z M11 18 a1 1 0 0 1 2 0 V30 a1 1 0 0 1 -2 0 Z M15 21 a1 1 0 0 1 2 0 V30 a1 1 0 0 1 -2 0 Z"/>
+    <rect x="17" y="13" width="2" height="2"/><rect x="20" y="14" width="3" height="3"/><rect x="23" y="9" width="3" height="3"/>
+    <rect x="26" y="4" width="3" height="3"/><rect x="29" y="8" width="2" height="2"/><rect x="31" y="1" width="2" height="2"/>
+    </svg>
+    """
+    let image = NSImage(data: Data(svg.utf8)) ?? NSImage(systemSymbolName: "trash", accessibilityDescription: nil)!
+    image.size = NSSize(width: 18, height: 18)
+    image.isTemplate = true
+    return image
+}()
+
 @main struct MBGApp: App {
     @StateObject private var model = Model()
 
@@ -23,8 +40,10 @@ func memory(_ kb: Int) -> String {
             ContentView().environmentObject(model).tint(accent).task { await model.start() }
         }
         .defaultSize(width: 1180, height: 820)
-        MenuBarExtra("Mac Bin Gone", systemImage: "trash") {
+        MenuBarExtra {
             MenuView().environmentObject(model).tint(accent)
+        } label: {
+            Image(nsImage: menuBarIcon).accessibilityLabel("Mac Bin Gone")
         }
         .menuBarExtraStyle(.window)
     }
@@ -67,219 +86,70 @@ extension View {
     func caption() -> some View { font(.system(size: 13)).foregroundStyle(muted) }
 }
 
-/// The centred reading column every screen uses.
-struct Page<Content: View>: View {
-    var width: CGFloat = 680
-    @ViewBuilder var content: Content
+/// The headline of a tab, what it is doing, and its buttons.
+struct TabHeader<Actions: View>: View {
+    let title: String, detail: String
+    var busy: String?
+    @ViewBuilder var actions: Actions
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 28) { content }
-                .frame(maxWidth: width, alignment: .leading)
-                .padding(.horizontal, 24).padding(.vertical, 40)
-                .frame(maxWidth: .infinity)
-        }
-    }
-}
-
-struct Heading: View {
-    let title: String, subtitle: String
-    var large = false
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Text(title).font(.system(size: large ? 34 : 28, weight: .semibold))
-            Text(subtitle).font(.system(size: 15)).foregroundStyle(.secondary)
-        }
-    }
-}
-
-struct Primary: ButtonStyle {
-    var wide = false
-    @Environment(\.isEnabled) private var enabled
-
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .font(.system(size: 15, weight: .semibold))
-            .foregroundStyle(Color(nsColor: .windowBackgroundColor))
-            .padding(.horizontal, 22).frame(maxWidth: wide ? .infinity : nil, minHeight: 36)
-            .background(Color.primary, in: RoundedRectangle(cornerRadius: 10))
-            .opacity(enabled ? (configuration.isPressed ? 0.8 : 1) : 0.35)
-    }
-}
-
-/// The selection summary and main action pinned under a list.
-struct Footer: View {
-    let title: String, subtitle: String, action: String, enabled: Bool, run: () -> Void
-
-    var body: some View {
-        VStack(spacing: 0) {
-            Divider()
-            HStack(spacing: 16) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(title).font(.system(size: 15, weight: .semibold))
-                    Text(subtitle).caption()
+        HStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text(title).font(.system(size: 22, weight: .semibold)).monospacedDigit().lineLimit(1).minimumScaleFactor(0.75)
+                HStack(spacing: 8) {
+                    if let busy { ProgressView().controlSize(.small); Text(busy) }
+                    Text(detail).monospacedDigit()
                 }
-                Spacer()
-                Button(action, action: run).buttonStyle(Primary()).disabled(!enabled)
+                .caption().lineLimit(2)
             }
-            .padding(.horizontal, 24).padding(.vertical, 14)
+            Spacer()
+            actions
         }
+        .controlSize(.large).padding(.horizontal, 20).padding(.vertical, 14)
     }
 }
 
-struct StorageBar: View {
-    @EnvironmentObject var m: Model
-    var cleanLabel = "Can be cleaned"
-    var legend = true
-
-    var body: some View {
-        let clean = m.cleanableKB, other = max(0, m.totalKB - m.freeKB - clean)
-        VStack(alignment: .leading, spacing: 12) {
-            GeometryReader { g in
-                let unit = max(0, g.size.width - 4) / CGFloat(max(1, m.totalKB))
-                HStack(spacing: 2) {
-                    Rectangle().fill(.tint).frame(width: unit * CGFloat(clean))
-                    Rectangle().fill(Color.primary.opacity(0.3)).frame(width: unit * CGFloat(other))
-                    Rectangle().fill(Color.primary.opacity(0.1))
-                }
-            }
-            .frame(height: 10).clipShape(Capsule())
-            if legend {
-                HStack(spacing: 24) {
-                    key(.tint, cleanLabel, clean)
-                    key(Color.primary.opacity(0.3), "Other files", other)
-                    key(Color.primary.opacity(0.1), "Free", m.freeKB)
-                }
-                .font(.system(size: 13))
-            }
-        }
-    }
-
-    private func key<S: ShapeStyle>(_ style: S, _ label: String, _ kb: Int) -> some View {
-        HStack(spacing: 8) {
-            Circle().fill(style).frame(width: 8, height: 8)
-            Text(label).foregroundStyle(.secondary)
-            Text(size(kb))
-        }
-    }
+/// A number in a table column.
+func number(_ text: String, bold: Bool = false) -> some View {
+    Text(text).monospacedDigit().fontWeight(bold ? .medium : .regular).lineLimit(1).frame(maxWidth: .infinity, alignment: .trailing)
 }
 
 // MARK: Clean up
 
 struct CleanView: View {
     @EnvironmentObject var m: Model
-    @State private var open: Set<String> = [catalog[0].id]
 
     var body: some View {
         if m.steps != nil { RunView() } else { chooser }
     }
 
     private var chooser: some View {
-        let kb = m.picked.reduce(0) { $0 + m.kb($1) }
-        return VStack(spacing: 0) {
-            Page {
-                VStack(alignment: .leading, spacing: 16) {
-                    Heading(title: m.problem ?? "\(size(m.cleanableKB)) can be freed",
-                            subtitle: m.scanning ? "Still measuring folders…" : "This Mac has \(size(m.freeKB)) free right now.", large: true)
-                    StorageBar()
-                }
-                if let logs = m.oneDriveLogsKB { oneDriveNotice(logs) }
-                VStack(alignment: .leading, spacing: 8) {
-                    Text("Choose what to clean").font(.system(size: 13, weight: .semibold)).foregroundStyle(.secondary).padding(.bottom, 4)
-                    ForEach(m.groups) { group in
-                        GroupCard(group: group, open: Binding(
-                            get: { open.contains(group.id) },
-                            set: { if $0 { open.insert(group.id) } else { open.remove(group.id) } }))
-                    }
-                }
-            }
-            Footer(title: m.picked.isEmpty ? "Nothing selected" : "\(size(kb)) selected",
-                   subtitle: m.picked.isEmpty ? "Tick the things you want to remove." : "\(m.picked.count) \(m.picked.count == 1 ? "item" : "items")",
-                   action: "Clean up…", enabled: !m.picked.isEmpty) { m.confirming = true }
+        ChoicePage(title: m.problem ?? "\(size(m.cleanableKB)) can be freed",
+                   detail: "This Mac has \(size(m.freeKB)) free of \(size(m.totalKB)).",
+                   busy: m.scanning ? "Still measuring folders…" : nil,
+                   notice: m.oneDriveLogsKB.map { kb in
+                       .init(text: "OneDrive logs take up \(size(kb)). If they keep growing, quit OneDrive first, then clean them.", action: "Tick") { m.selected.insert("onedrive-logs") }
+                   },
+                   groups: groups, empty: m.scanning ? "Measuring what can be cleaned…" : "There is nothing to clean.",
+                   hint: "Tick what you want to remove.", outcome: "This Mac would have about \(size(m.freeKB + m.picked.reduce(0) { $0 + m.kb($1) })) free.",
+                   ticked: $m.selected, closed: ["group " + Self.nothing]) {
+            Button("Clean up…") { m.confirming = true }.buttonStyle(.borderedProminent).disabled(m.picked.isEmpty)
+                .help(m.picked.isEmpty ? "Tick something in the list first" : "Asks once more before anything is removed")
         }
     }
 
-    private func oneDriveNotice(_ kb: Int) -> some View {
-        HStack(spacing: 12) {
-            Image(systemName: "exclamationmark.triangle")
-            Text("OneDrive logs take up \(size(kb)). If they keep growing, quit OneDrive first, then clean them.")
-            Spacer()
-            Button("Select") { m.selected.insert("onedrive-logs") }
-        }
-        .padding(.horizontal, 16).padding(.vertical, 12)
-        .background(warning, in: RoundedRectangle(cornerRadius: 12))
-    }
-}
+    private static let nothing = "Nothing to clean"
 
-struct GroupCard: View {
-    @EnvironmentObject var m: Model
-    let group: Group
-    @Binding var open: Bool
-
-    var body: some View {
-        let rows = m.rows(in: group), ids = Set(rows.map(\.id)), picked = ids.intersection(m.selected)
-        VStack(spacing: 0) {
-            HStack(spacing: 12) {
-                Toggle(isOn: ticked(ids)) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(group.name).font(.system(size: 15, weight: .semibold))
-                        Text(group.desc).caption()
-                    }
-                    .padding(.leading, 6)
-                }
-                .toggleStyle(.checkbox).disabled(rows.isEmpty)
-                Spacer()
-                if !picked.isEmpty && picked != ids {
-                    Text("\(picked.count) of \(ids.count) selected").font(.system(size: 13)).foregroundStyle(.tint)
-                }
-                Text(rows.isEmpty ? "Nothing to clean" : size(rows.reduce(0) { $0 + m.kb($1) }))
-                    .font(.system(size: 15)).monospacedDigit().foregroundStyle(rows.isEmpty ? .secondary : .primary)
-                Button { open.toggle() } label: {
-                    Image(systemName: "chevron.right").rotationEffect(.degrees(open ? 90 : 0)).frame(width: 28, height: 28).contentShape(Rectangle())
-                }
-                .buttonStyle(.plain).foregroundStyle(.secondary)
-                .accessibilityLabel(open ? "Hide items in \(group.name)" : "Show items in \(group.name)")
-                .opacity(rows.count > 1 ? 1 : 0).disabled(rows.count < 2)
-            }
-            .padding(.leading, 16).padding(.trailing, 8).padding(.vertical, 12)
-            if open && rows.count > 1 { items(rows) }
-        }
-        .background(tinted, in: RoundedRectangle(cornerRadius: 12))
+    private var groups: [ChoiceGroup] {
+        let full = m.groups.map { group in ChoiceGroup(name: group.name, note: group.desc, icon: group.icon, items: m.rows(in: group).map(choice)) }.filter { !$0.items.isEmpty }
+        let empty = m.groups.flatMap(m.emptyRows).map(choice)
+        return m.scanning || empty.isEmpty ? full : full + [ChoiceGroup(name: Self.nothing, note: "Less than 1 MB each.", icon: "checkmark", items: empty, tickable: false)]
     }
 
-    private func items(_ rows: [Row]) -> some View {
-        let empty = m.emptyRows(in: group).map(\.name)
-        return VStack(alignment: .leading, spacing: 0) {
-            ForEach(rows) { row in
-                HStack(spacing: 12) {
-                    Toggle(isOn: ticked([row.id])) {
-                        VStack(alignment: .leading, spacing: 1) {
-                            Text(row.name).font(.system(size: 14))
-                            if !row.note.isEmpty { Text(row.note).caption() }
-                        }
-                        .padding(.leading, 6)
-                    }
-                    .toggleStyle(.checkbox)
-                    Spacer()
-                    if row.warn { Tag(text: "Check first") }
-                    Text(size(m.kb(row))).font(.system(size: 14)).monospacedDigit().foregroundStyle(.secondary)
-                }
-                .padding(.horizontal, 10).padding(.vertical, 8)
-            }
-            if !empty.isEmpty {
-                Text("\(ListFormatter.localizedString(byJoining: empty)) \(empty.count == 1 ? "has" : "have") nothing to clean.")
-                    .caption().padding(.leading, 38).padding(.vertical, 6)
-            }
-        }
-        .padding(.vertical, 4)
-        .background(Color(nsColor: .windowBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
-        .padding([.horizontal, .bottom], 6)
-    }
-
-    private func ticked(_ ids: Set<String>) -> Binding<Bool> {
-        Binding(get: { !ids.isEmpty && ids.isSubset(of: m.selected) },
-                set: { if $0 { m.selected.formUnion(ids) } else { m.selected.subtract(ids) } })
+    private func choice(_ row: Row) -> Choice {
+        let paths = row.keys.first.flatMap { m.entries[$0]?.paths } ?? []
+        return Choice(id: row.id, name: row.name, note: row.note, kb: m.kb(row), paths: paths,
+                      removal: "Deleted for good, not moved to the Trash.", commands: m.commands(for: row), warn: row.warn)
     }
 }
 
@@ -302,27 +172,14 @@ struct ConfirmSheet: View {
         let rows = m.picked
         VStack(alignment: .leading, spacing: 18) {
             VStack(alignment: .leading, spacing: 6) {
-                Text("Free up \(size(rows.reduce(0) { $0 + m.kb($1) }))?").font(.system(size: 20, weight: .semibold))
-                Text("\(rows.count == 1 ? "This item" : "These \(rows.count) items") will be removed.").foregroundStyle(.secondary)
+                Text("Free up \(size(rows.reduce(0) { $0 + m.kb($1) }))?").font(.system(size: 17, weight: .semibold)).monospacedDigit()
+                Text("\(rows.count == 1 ? "This item" : "These \(rows.count) items") will be removed.").caption()
             }
-            VStack(spacing: 0) {
-                ForEach(rows) { row in
-                    HStack(alignment: .firstTextBaseline) {
-                        VStack(alignment: .leading, spacing: 1) {
-                            Text(row.name)
-                            if row.warn { Text(row.note).caption() }
-                        }
-                        Spacer()
-                        Text(size(m.kb(row))).monospacedDigit().foregroundStyle(.secondary)
-                    }
-                    .padding(.vertical, 7)
-                }
-            }
-            .padding(.horizontal, 14).padding(.vertical, 6)
-            .background(tinted, in: RoundedRectangle(cornerRadius: 10))
+            ViewThatFits(in: .vertical) { list(rows); ScrollView { list(rows) } }
+                .frame(maxHeight: 300).background(tinted, in: RoundedRectangle(cornerRadius: 8))
             DisclosureGroup("Show the commands that will run", isExpanded: $showCommands) {
                 Text(rows.flatMap { m.commands(for: $0) }.joined(separator: "\n"))
-                    .font(.system(size: 12, design: .monospaced)).foregroundStyle(.secondary).textSelection(.enabled)
+                    .font(.system(size: 11, design: .monospaced)).foregroundStyle(muted).textSelection(.enabled)
                     .frame(maxWidth: .infinity, alignment: .leading).padding(.top, 8)
             }
             .font(.system(size: 13))
@@ -330,10 +187,27 @@ struct ConfirmSheet: View {
             HStack {
                 Spacer()
                 Button("Cancel") { dismiss() }.controlSize(.large).keyboardShortcut(.cancelAction)
-                Button("Clean up") { dismiss(); Task { await m.clean() } }.buttonStyle(Primary()).keyboardShortcut(.defaultAction)
+                Button("Clean up") { dismiss(); Task { await m.clean() } }.buttonStyle(.borderedProminent).controlSize(.large).keyboardShortcut(.defaultAction)
             }
         }
-        .padding(24).frame(width: 440)
+        .padding(20).frame(width: 440)
+    }
+
+    private func list(_ rows: [Row]) -> some View {
+        VStack(spacing: 0) {
+            ForEach(rows) { row in
+                HStack(alignment: .firstTextBaseline) {
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(row.name)
+                        if row.warn { Text(row.note).caption() }
+                    }
+                    Spacer()
+                    number(size(m.kb(row))).fixedSize()
+                }
+                .padding(.vertical, 5)
+            }
+        }
+        .font(.system(size: 13)).padding(.horizontal, 12).padding(.vertical, 5)
     }
 }
 
@@ -346,68 +220,44 @@ struct RunView: View {
         let freed = steps.reduce(0) { if case .done(let kb) = $1.status { return $0 + kb } else { return $0 } }
         let done = steps.filter { $0.status != .waiting && $0.status != .running }.count
         let failed = steps.filter { if case .failed = $0.status { return true } else { return false } }.count
-        Page(width: 480) {
-            if m.finished {
-                Image(systemName: failed == 0 ? "checkmark.circle" : "exclamationmark.circle").font(.system(size: 40, weight: .light)).foregroundStyle(.tint)
-                Heading(title: "\(size(freed)) freed",
-                        subtitle: (failed == 0 ? "" : "\(failed) could not be removed. ") + "This Mac now has \(size(m.freeKB)) free.", large: true)
-                StorageBar(cleanLabel: "Left to clean")
-            } else {
-                Heading(title: "Cleaning up", subtitle: "\(done) of \(steps.count) done. \(size(freed)) freed so far.")
-                ProgressView(value: Double(done), total: Double(max(1, steps.count)))
-            }
-            VStack(spacing: 0) {
-                ForEach(steps) { step in
-                    StepRow(step: step)
-                    if step.id != steps.last?.id { Divider() }
+        VStack(spacing: 0) {
+            TabHeader(title: m.finished ? "\(size(freed)) freed" : "\(size(freed)) freed so far",
+                      detail: m.finished ? (failed == 0 ? "" : "\(failed) could not be removed. ") + "This Mac now has \(size(m.freeKB)) free of \(size(m.totalKB))."
+                                         : "\(done) of \(steps.count) done. What is already removed stays removed.",
+                      busy: m.finished ? nil : steps.first { $0.status == .running }.map { "Removing \($0.row.name)…" }) {
+                if m.finished {
+                    Button("Back to the list") { m.steps = nil }.buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction)
+                } else {
+                    Button(m.stopping ? "Stopping after this item" : "Stop after this item") { m.stopping = true }.disabled(m.stopping)
                 }
             }
-            if m.finished {
-                Button("Done") { m.steps = nil }.buttonStyle(Primary()).keyboardShortcut(.defaultAction)
-            } else {
-                VStack(alignment: .leading, spacing: 8) {
-                    Button(m.stopping ? "Stopping after this item" : "Stop after this item") { m.stopping = true }
-                        .controlSize(.large).disabled(m.stopping)
-                    Text("Items that are already removed stay removed.").caption()
-                }
+            Divider()
+            Table(steps) {
+                TableColumn("Name") { step in HStack(spacing: 8) { icon(step.status).frame(width: 18); Text(step.row.name).lineLimit(1) } }.width(min: 200, ideal: 300)
+                TableColumn("Result") { step in Text(result(step.status)).foregroundStyle(muted).lineLimit(1).help(result(step.status)) }.width(min: 160, ideal: 500)
+                TableColumn("Freed") { step in number({ if case .done(let kb) = step.status { return size(kb) } else { return "" } }(), bold: true) }.width(min: 64, ideal: 80)
             }
+            .tableStyle(.inset(alternatesRowBackgrounds: false))
+            Divider()
+            DiskStrip(text: "Left to clean: \(size(m.cleanableKB)).", found: m.cleanableKB)
         }
     }
-}
 
-struct StepRow: View {
-    let step: Step
-
-    var body: some View {
-        HStack(spacing: 14) {
-            icon.frame(width: 18)
-            VStack(alignment: .leading, spacing: 1) {
-                Text(step.row.name).fontWeight(step.status == .running ? .semibold : .regular)
-                if case .failed(let log) = step.status {
-                    Text(log.trimmingCharacters(in: .whitespacesAndNewlines)).caption().lineLimit(2)
-                }
-            }
-            Spacer()
-            Text(status).monospacedDigit().foregroundStyle(.secondary)
-        }
-        .frame(minHeight: 44)
-    }
-
-    @ViewBuilder private var icon: some View {
-        switch step.status {
+    @ViewBuilder private func icon(_ status: Step.Status) -> some View {
+        switch status {
         case .running: ProgressView().controlSize(.small)
-        case .done: Image(systemName: "checkmark.circle")
+        case .done: Image(systemName: "checkmark.circle").foregroundStyle(.tint)
         case .failed: Image(systemName: "exclamationmark.triangle")
-        case .waiting, .skipped: Image(systemName: "circle").foregroundStyle(.tertiary)
+        case .waiting, .skipped: Image(systemName: "circle").foregroundStyle(muted)
         }
     }
 
-    private var status: String {
-        switch step.status {
+    private func result(_ status: Step.Status) -> String {
+        switch status {
         case .waiting: return "Waiting"
         case .running: return "Removing now"
-        case .done(let kb): return "\(size(kb)) freed"
-        case .failed: return "Failed"
+        case .done: return "Removed"
+        case .failed(let log): return "Failed: " + log.trimmingCharacters(in: .whitespacesAndNewlines)
         case .skipped: return "Not removed"
         }
     }
@@ -434,51 +284,53 @@ struct Bar: View {
 struct OldView: View {
     @EnvironmentObject var m: Model
     @AppStorage("oldRoot") private var root = ""
-    @AppStorage("oldDays") private var days = 30
-    @State private var picked: Set<String> = []
+    @State private var ticked: Set<String> = []
     @State private var loading = false
     @State private var failure: String?
 
     private var folder: String { root.isEmpty ? m.home + "/udd" : root }   // the tool's default root
 
     var body: some View {
-        let found = m.old ?? []
-        let chosen = found.filter { picked.contains($0.path) }
-        VStack(spacing: 0) {
-            Page {
-                Heading(title: "Old builds", subtitle: "Folders such as node_modules and build output in projects you have not touched for a while. They come back when you install or build again.")
-                HStack(spacing: 20) {
-                    HStack(spacing: 10) {
-                        Text("Look in").foregroundStyle(.secondary)
-                        Button { choose() } label: { Label(folder.replacingOccurrences(of: m.home, with: "~"), systemImage: "folder") }
-                    }
-                    Picker("Not changed for", selection: $days) {
-                        ForEach([30, 60, 90], id: \.self) { Text("\($0) days").tag($0) }
-                    }
-                    .fixedSize()
-                    Spacer()
-                    if loading {
-                        Text("Still searching…").foregroundStyle(.secondary)
-                        ProgressView().controlSize(.small)
-                    }
-                }
-                .controlSize(.large)
-                if let failure { Text(failure).caption() }
-                VStack(spacing: 4) { ForEach(found) { row($0) } }
-                if !loading && found.isEmpty { Text("Nothing old in this folder.").foregroundStyle(.secondary) }
-            }
-            Footer(title: chosen.isEmpty ? "Nothing selected" : "\(size(chosen.reduce(0) { $0 + $1.kb })) selected",
-                   subtitle: chosen.isEmpty ? "Tick the folders you want to remove." : "\(chosen.count) \(chosen.count == 1 ? "folder" : "folders"). You can put them back from the Trash.",
-                   action: "Move to Trash", enabled: !chosen.isEmpty) { trash(chosen) }
+        let found = m.old ?? [], chosen = found.filter { ticked.contains($0.path) }
+        ChoicePage(title: found.isEmpty && loading ? "Looking for build folders" : "\(size(found.reduce(0) { $0 + $1.kb })) in \(found.count) build \(found.count == 1 ? "folder" : "folders")",
+                   detail: "Such as node_modules, oldest first. They come back when you install or build again.",
+                   busy: loading ? "Still searching…" : nil,
+                   notice: failure.map { .init(text: $0) },
+                   groups: OldView.byAge(found).map { age, builds in ChoiceGroup(name: age.name, note: age.note, icon: "clock", items: builds.map(choice)) },
+                   empty: loading ? "Looking in \(m.short(folder))…" : "There are no build folders of 10 MB or more in \(m.short(folder)).",
+                   hint: "Tick the folders you want to remove.", outcome: "The space is free once you empty the Trash.",
+                   ticked: $ticked) {
+            Button { choose() } label: { Label(m.short(folder), systemImage: "folder").lineLimit(1) }.help("Choose another folder to look in")
+            Button("Move to Trash") { trash(chosen) }.buttonStyle(.borderedProminent).disabled(chosen.isEmpty)
+                .help(chosen.isEmpty ? "Tick something in the list first" : "You can put them back from the Trash")
         }
-        .task(id: "\(folder)|\(days)|\(m.generation)") { await load() }
+        .task(id: "\(folder)|\(m.generation)") { await load() }
+    }
+
+    private func choice(_ build: Sized) -> Choice {
+        let project = (build.path as NSString).deletingLastPathComponent
+        return Choice(id: build.path, name: project.hasPrefix(folder + "/") ? String(project.dropFirst(folder.count + 1)) : m.short(project),
+                      note: [(build.path as NSString).lastPathComponent, day(build.changed)].filter { !$0.isEmpty }.joined(separator: ", "), kb: build.kb, paths: [build.path],
+                      removal: "Moved to the Trash. Install or build again to get it back.")
+    }
+
+    struct Age { let days: Double, name: String; var note = "" }
+    private static let ages = [
+        Age(days: 90, name: "Not changed for 90 days"), Age(days: 30, name: "Changed 30 to 90 days ago"),
+        Age(days: 7, name: "Changed 7 to 30 days ago"), Age(days: -.infinity, name: "Changed in the last 7 days", note: "You may still be working on these."),
+    ]
+
+    /// Oldest first; ages without a build folder are left out.
+    static func byAge(_ builds: [Sized], now: Date = Date()) -> [(Age, [Sized])] {
+        let groups = Dictionary(grouping: builds) { build in ages.firstIndex { now.timeIntervalSince(build.changed) >= $0.days * 86400 }! }
+        return groups.sorted { $0.key < $1.key }.map { (ages[$0.key], $0.value) }
     }
 
     private func load() async {
         loading = true
-        await m.findOld(root: folder, days: days)
+        await m.findOld(root: folder)
         if Task.isCancelled { return }
-        picked.formIntersection((m.old ?? []).map(\.path))
+        ticked.formIntersection((m.old ?? []).map(\.path))
         loading = false
     }
 
@@ -496,29 +348,6 @@ struct OldView: View {
         panel.canChooseDirectories = true; panel.canChooseFiles = false
         if panel.runModal() == .OK, let url = panel.url { root = url.path }
     }
-
-    private func row(_ item: Sized) -> some View {
-        let rel = item.path.hasPrefix(folder + "/") ? String(item.path.dropFirst(folder.count + 1)) : item.path
-        let changed = (try? FileManager.default.attributesOfItem(atPath: item.path))?[.modificationDate] as? Date
-        return HStack(spacing: 14) {
-            Toggle(isOn: Binding(get: { picked.contains(item.path) },
-                                 set: { if $0 { picked.insert(item.path) } else { picked.remove(item.path) } })) {
-                VStack(alignment: .leading, spacing: 1) {
-                    Text((rel as NSString).deletingLastPathComponent).font(.system(size: 15, weight: .medium)).lineLimit(1).truncationMode(.head)
-                    Text((rel as NSString).lastPathComponent).caption()
-                }
-                .padding(.leading, 6)
-            }
-            .toggleStyle(.checkbox)
-            Spacer()
-            if let changed {
-                Text(RelativeDateTimeFormatter().localizedString(for: changed, relativeTo: Date())).caption()
-            }
-            Text(size(item.kb)).monospacedDigit().frame(width: sizeColumn, alignment: .trailing)
-        }
-        .padding(.horizontal, 16).padding(.vertical, 10)
-        .background(picked.contains(item.path) ? tinted : .clear, in: RoundedRectangle(cornerRadius: 10))
-    }
 }
 
 // MARK: Menu bar
@@ -534,12 +363,12 @@ struct MenuView: View {
                 Text("\(size(m.cleanableKB)) can be freed").font(.system(size: 24, weight: .semibold))
                 Text("This Mac has \(size(m.freeKB)) free.").caption()
             }
-            StorageBar(legend: false)
-            Button("Clean up…") { show(.clean) }.buttonStyle(Primary(wide: true))
+            DiskBar(found: m.cleanableKB).frame(height: 10)
+            Button { show(.clean) } label: { Text("Clean up…").frame(maxWidth: .infinity) }.buttonStyle(.borderedProminent).controlSize(.large)
             Divider()
             VStack(spacing: 0) {
                 link("Large folders", detail: "", tab: .large)
-                link("Old builds", detail: m.old.map { "\($0.count) found" } ?? "", tab: .old)
+                link("Old builds", detail: m.old.map { size($0.reduce(0) { $0 + $1.kb }) } ?? "", tab: .old)
                 link("Activity", detail: m.stack.isEmpty ? "" : "\(m.stack.count) running", tab: .activity)
             }
             Divider()
@@ -548,7 +377,7 @@ struct MenuView: View {
                 Spacer()
                 Button("Quit") { NSApp.terminate(nil) }
             }
-            .buttonStyle(.plain).foregroundStyle(.secondary)
+            .buttonStyle(.plain).foregroundStyle(muted)
         }
         .padding(18).frame(width: 340)
         .task { await m.refreshActivity() }

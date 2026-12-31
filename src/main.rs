@@ -69,6 +69,17 @@ impl Item {
         self.paths.iter().map(|p| home.join(p)).collect()
     }
 
+    /// What cleaning it removes, for its size. `simctl` keeps every simulator that Xcode can still use.
+    fn removes(&self, home: &Path) -> Vec<PathBuf> {
+        let paths = self.paths(home);
+        if self.key != "simulators" || !paths[0].exists() {
+            return paths;
+        }
+        let list = Command::new("/usr/bin/xcrun").args(["simctl", "list", "devices"]).stderr(std::process::Stdio::null()).output();
+        let list = list.map_or(String::new(), |o| String::from_utf8_lossy(&o.stdout).into_owned());
+        unavailable(&list).map(|id| paths[0].join(id)).collect()
+    }
+
     /// The bash command that cleans this item. It is shown to the user and run as shown.
     fn command(&self, home: &Path) -> String {
         let glob = match self.clean {
@@ -79,6 +90,12 @@ impl Item {
         let paths: Vec<_> = self.paths(home).iter().map(|p| format!("'{}'{glob}", p.display().to_string().replace('\'', r"'\''"))).collect();
         format!("mbg rm {}{}", paths.join(" "), self.note)
     }
+}
+
+/// The IDs in the output of `simctl list devices` of simulators whose runtime is gone.
+fn unavailable(list: &str) -> impl Iterator<Item = &str> {
+    let id = |s: &&str| s.len() == 36 && s.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-');
+    list.lines().filter(|l| l.contains("(unavailable")).filter_map(move |l| l.split(['(', ')']).find(id))
 }
 
 /// Runs a clean command with this binary first on PATH, so that `mbg rm` is this one.
@@ -96,7 +113,7 @@ fn gb(kb: u64) -> String {
 /// Sizes of `items` in KB, in the same order.
 fn sizes(items: &[&Item], home: &Path) -> Vec<u64> {
     let kb = Mutex::new(vec![0; items.len()]);
-    disk::measure(&items.iter().map(|i| i.paths(home)).collect::<Vec<_>>(), |i, n| kb.lock().unwrap()[i] = n);
+    disk::measure(&items.iter().map(|i| i.removes(home)).collect::<Vec<_>>(), |i, n| kb.lock().unwrap()[i] = n);
     kb.into_inner().unwrap()
 }
 
@@ -191,10 +208,10 @@ fn main() {
         ["clean", want] => clean(want, &home).unwrap_or_else(|e| fail(e)),
         ["items", ref key @ ..] if key.len() < 2 => {
             let items: Vec<_> = ITEMS.iter().filter(|i| key.is_empty() || key[0].is_empty() || key[0] == i.key).collect();
-            let groups: Vec<_> = items.iter().map(|i| i.paths(&home)).collect();
+            let groups: Vec<_> = items.iter().map(|i| i.removes(&home)).collect();
             // each line is printed as soon as it is known, so the app can fill in one by one
             disk::measure(&groups, |i, kb| {
-                let paths: Vec<_> = groups[i].iter().map(|p| p.display().to_string()).collect();
+                let paths: Vec<_> = items[i].paths(&home).iter().map(|p| p.display().to_string()).collect();
                 println!("{}\t{kb}\t{}\t{}", items[i].key, paths.join(";"), items[i].command(&home));
             });
         }
@@ -226,5 +243,21 @@ fn main() {
             eprintln!("{USAGE}");
             exit(1)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finds_simulators_without_a_runtime() {
+        let list = "== Devices ==
+-- iOS 26.5 --
+    iPad Pro (11-inch) (56AA53CC-8EF3-4DD8-BE8B-FA1F1858827C) (Shutdown)
+-- Unavailable: com.apple.CoreSimulator.SimRuntime.iOS-16-4 --
+    iPad Pro (11-inch) (BF258DD3-B16C-40E5-887A-32A751765C7A) (Shutdown) (unavailable, runtime profile not found)
+";
+        assert_eq!(unavailable(list).collect::<Vec<_>>(), ["BF258DD3-B16C-40E5-887A-32A751765C7A"]);
     }
 }

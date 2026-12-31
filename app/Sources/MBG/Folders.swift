@@ -30,7 +30,7 @@ struct LargeView: View {
 
     private func content(wide: Bool) -> some View {
         VStack(spacing: 0) {
-            header(wide: wide).padding(.horizontal, 20).padding(.vertical, 14)
+            header(wide: wide)
             Divider()
             VSplitView {
                 HSplitView {
@@ -58,16 +58,9 @@ struct LargeView: View {
 
     private func header(wide: Bool) -> some View {
         let home = m.tree.homeNode
-        return HStack(spacing: 12) {
-            VStack(alignment: .leading, spacing: 3) {
-                Text(m.problem ?? "\(size(home.kb)) in your home folder").font(.system(size: 22, weight: .semibold)).monospacedDigit().lineLimit(1).minimumScaleFactor(0.75)
-                HStack(spacing: 8) {
-                    if loading { ProgressView().controlSize(.small); Text(m.types.isEmpty ? "Still measuring folders…" : "Measuring again…") }
-                    Text("\(home.files.formatted()) files in \(home.folders.formatted()) folders. This Mac has \(size(m.freeKB)) free of \(size(m.totalKB)).").monospacedDigit()
-                }
-                .caption().lineLimit(2)
-            }
-            Spacer()
+        return TabHeader(title: m.problem ?? "\(size(home.kb)) in your home folder",
+                         detail: "\(home.files.formatted()) files in \(home.folders.formatted()) folders. This Mac has \(size(m.freeKB)) free of \(size(m.totalKB)).",
+                         busy: !loading ? nil : m.types.isEmpty ? "Still measuring folders…" : "Measuring again…") {
             if let known = picked.flatMap(m.row(at:)) {
                 Button("Clean up…") { m.selected = [known.id]; m.tab = .clean; m.confirming = true }
                     .disabled(m.steps != nil).help("\(known.name) can be cleaned.")
@@ -76,7 +69,6 @@ struct LargeView: View {
             Picker("List", selection: Binding(get: { wide && listing == .types ? .folders : listing }, set: { listing = $0 })) { ForEach(Listing.allCases.filter { $0 != .types || !wide }) { Text($0.rawValue).tag($0) } }
                 .pickerStyle(.segmented).labelsHidden().fixedSize()
         }
-        .controlSize(.large)
     }
 
     /// What the pointer or the selection is on, and what the colours stand for.
@@ -86,7 +78,7 @@ struct LargeView: View {
             HStack(spacing: 10) {
                 if let node = hovered ?? (ext == nil ? picked.flatMap(m.tree.node(at:)) : nil) {
                     Text(size(node.kb)).monospacedDigit().fontWeight(.semibold)
-                    Text(short(node.isRest ? node.folder : node.path) + (node.isRest ? ", items under 1 MB" : "")).foregroundStyle(muted).truncationMode(.middle)
+                    Text(m.short(node.isRest ? node.folder : node.path) + (node.isRest ? ", items under 1 MB" : "")).foregroundStyle(muted).truncationMode(.middle)
                 } else if ext == nil {
                     Text("Point at a block to see what it is. Click it to find it in the list.").foregroundStyle(muted)
                 } else {
@@ -117,7 +109,7 @@ struct LargeView: View {
             TableColumn("Part of folder", value: \.share) { node in
                 HStack(spacing: 8) {
                     Bar(fraction: node.share)
-                    Text(node.share.formatted(.percent.precision(.fractionLength(1)))).monospacedDigit().frame(width: 46, alignment: .trailing)
+                    Text(node.share.formatted(.percent.precision(.fractionLength(1)))).monospacedDigit().frame(width: 52, alignment: .trailing)
                 }
             }
             .width(min: 90, ideal: 104)
@@ -127,7 +119,7 @@ struct LargeView: View {
             TableColumn("Folders", value: \.folders) { number($0.isDir || $0.isRest ? $0.folders.formatted() : "") }.width(min: 50, ideal: 60)
             TableColumn("Last change", value: \.changed) { number($0.isRest ? "" : day($0.changed)) }.width(min: 74, ideal: 84)
         }
-        .contextMenu(forSelectionType: String.self) { paths in menu(paths.first) } primaryAction: { paths in
+        .contextMenu(forSelectionType: String.self) { paths in PathMenu(path: paths.first) } primaryAction: { paths in
             if let path = paths.first { toggle(path) }
         }
         .overlay { if m.tree.homeNode.files == 0 { Text(loading ? "Measuring your home folder…" : "Your home folder is empty.").foregroundStyle(muted) } }
@@ -145,9 +137,9 @@ struct LargeView: View {
             TableColumn("On disk", value: \.kb) { number(size($0.kb), bold: true) }.width(min: 64, ideal: 74)
             TableColumn("File size", value: \.lengthKB) { number(size($0.lengthKB)) }.width(min: 64, ideal: 74)
             TableColumn("Last change", value: \.changed) { number(day($0.changed)) }.width(min: 74, ideal: 84)
-            TableColumn("Folder", value: \.folder) { Text(short($0.folder)).foregroundStyle(quiet($0)).lineLimit(1).truncationMode(.middle) }.width(min: 120, ideal: 260)
+            TableColumn("Folder", value: \.folder) { Text(m.short($0.folder)).foregroundStyle(quiet($0)).lineLimit(1).truncationMode(.middle) }.width(min: 120, ideal: 260)
         }
-        .contextMenu(forSelectionType: String.self) { paths in menu(paths.first) } primaryAction: { paths in
+        .contextMenu(forSelectionType: String.self) { paths in PathMenu(path: paths.first) } primaryAction: { paths in
             if let path = paths.first { showInFinder(path) }
         }
     }
@@ -180,7 +172,7 @@ struct LargeView: View {
             Text(node.name).foregroundStyle(node.isRest ? quiet(node) : .primary).lineLimit(1).truncationMode(.middle)
         }
         .padding(.leading, CGFloat(node.depth) * 16)
-        .help(short(node.isRest ? node.folder : node.path))
+        .help(m.short(node.isRest ? node.folder : node.path))
     }
 
     /// The left and right arrow keys close and open the selected folder.
@@ -196,24 +188,11 @@ struct LargeView: View {
         .opacity(0).accessibilityHidden(true)
     }
 
-    @ViewBuilder private func menu(_ path: String?) -> some View {
-        if let path {
-            Button("Show in Finder") { showInFinder(path) }
-            Button("Copy path") { NSPasteboard.general.clearContents(); NSPasteboard.general.setString(path, forType: .string) }
-        }
-    }
-
-    private func number(_ text: String, bold: Bool = false) -> some View {
-        Text(text).monospacedDigit().fontWeight(bold ? .medium : .regular).lineLimit(1).frame(maxWidth: .infinity, alignment: .trailing)
-    }
     /// Nothing for an empty folder, which has no newest file.
-    private func day(_ date: Date) -> String { date.timeIntervalSince1970 <= 0 ? "" : date.formatted(.dateTime.day().month(.abbreviated).year()) }
     /// Muted text is too faint on the colour of a selected row.
     private func quiet(_ node: Node) -> Color { node.id == picked ? .primary : muted }
     private func typeName(_ ext: String) -> String { ext.isEmpty ? "No extension" : "." + ext }
-    private func short(_ path: String) -> String { path.hasPrefix(m.home) ? "~" + path.dropFirst(m.home.count) : path }
     private func canOpen(_ node: Node?) -> Bool { node.map { $0.isDir && $0.files + $0.folders > 0 } ?? false }
-    private func showInFinder(_ path: String) { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)]) }
 
     private func toggle(_ path: String) {
         if open.remove(path) == nil, canOpen(m.tree.node(at: path)) { open.insert(path) }

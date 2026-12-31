@@ -3,7 +3,8 @@ import Combine
 
 /// One line of `mbg items`: a junk location the command-line tool knows how to clean.
 struct Entry {
-    let key: String, kb: Int, paths: [String], cmd: String
+    var kb: Int
+    let key: String, paths: [String], cmd: String
 
     init?(_ line: String) {
         let f = line.split(separator: "\t", maxSplits: 3, omittingEmptySubsequences: false).map(String.init)
@@ -20,13 +21,13 @@ struct Row: Identifiable {
 }
 
 struct Group: Identifiable {
-    let name: String, desc: String, rows: [Row]
+    let name: String, desc: String, icon: String, rows: [Row]
     var id: String { name }
 }
 
 /// Plain-language names for the tool's keys. The tool stays the source of paths and commands.
 let catalog = [
-    Group(name: "Build caches", desc: "Rebuilt or downloaded again the next time you build.", rows: [
+    Group(name: "Build caches", desc: "Rebuilt or downloaded again the next time you build.", icon: "hammer", rows: [
         Row(name: "Go build cache", keys: ["go-build"]),
         Row(name: "Xcode build data", keys: ["xcode-derived"]),
         Row(name: "Gradle", keys: ["gradle-cache"]),
@@ -35,17 +36,17 @@ let catalog = [
         Row(name: "Yarn", keys: ["yarn"]),
         Row(name: "Homebrew", keys: ["brew"]),
     ]),
-    Group(name: "Simulators and emulators", desc: "Phone simulators and their support files.", rows: [
+    Group(name: "Simulators and emulators", desc: "Phone simulators and their support files.", icon: "iphone", rows: [
         Row(name: "iOS simulators", keys: ["simulators"], note: "Only removes simulators Xcode can no longer use."),
         Row(name: "iOS device support", keys: ["ios-support"], note: "Created again when you connect a device."),
         Row(name: "Android emulators", keys: ["android-avd"], note: "Deletes every emulator you have set up.", warn: true),
         Row(name: "Claude simulator builds", keys: ["claude-sim"]),
     ]),
-    Group(name: "Docker", desc: "Build cache and images that no container is using.", rows: [
+    Group(name: "Docker", desc: "Build cache and images that no container is using.", icon: "shippingbox", rows: [
         // ponytail: both keys measure the same Docker folder, so the row shows the first key's size once
-        Row(name: "Docker", keys: ["docker-build", "docker-images"]),
+        Row(name: "Docker", keys: ["docker-build", "docker-images"], note: "The size is all Docker data; what a container uses is kept."),
     ]),
-    Group(name: "App caches and logs", desc: "Temporary files and logs left behind by apps.", rows: [
+    Group(name: "App caches and logs", desc: "Temporary files and logs left behind by apps.", icon: "app.dashed", rows: [
         Row(name: "Claude virtual machines", keys: ["claude-vm"]),
         Row(name: "Other app caches", keys: ["user-caches"]),
         Row(name: "Browser caches", keys: ["browser-cache"], note: "Chrome and Edge."),
@@ -60,11 +61,15 @@ private let oneDriveWarnKB = 1 << 20   // 1 GB
 private let lowDiskKB = 10 << 20       // 10 GB
 private let overloadPerCore = 2.0      // 1-minute load per core above which the Mac feels slow
 
+/// A build folder (a line of `mbg old`) and when it last changed.
 struct Sized: Identifiable {
-    let kb: Int, path: String
+    let kb: Int, path: String, changed: Date
     var id: String { path }
 
-    init(kb: Int, path: String) { self.kb = kb; self.path = path }
+    init(kb: Int, path: String, changed: Date? = nil) {
+        self.kb = kb; self.path = path
+        self.changed = changed ?? (try? FileManager.default.attributesOfItem(atPath: path))?[.modificationDate] as? Date ?? .distantPast
+    }
 
     init?(_ line: String) {
         let f = line.split(separator: "\t", maxSplits: 1)
@@ -308,7 +313,7 @@ struct Shell: Sendable {
     private var homeScan: Task<Void, Never>?
     private var homeMeasured = false   // `tree` is a complete scan, maybe from before the last clean
     private var oldScan: Task<Void, Never>?
-    private var oldQuery = ""
+    private var oldRoot = ""
 
     init(shell: Shell? = nil) {
         let env = ProcessInfo.processInfo.environment
@@ -365,7 +370,7 @@ struct Shell: Sendable {
     var groups: [Group] {
         let named = Set(catalog.flatMap { $0.rows.flatMap(\.keys) })
         let extra = order.filter { !named.contains($0) }.map { Row(name: $0, keys: [$0]) }
-        return extra.isEmpty ? catalog : catalog + [Group(name: "Other", desc: "Items the command-line tool also cleans.", rows: extra)]
+        return extra.isEmpty ? catalog : catalog + [Group(name: "Other", desc: "Items the command-line tool also cleans.", icon: "terminal", rows: extra)]
     }
 
     /// "Other app caches" is the tool's user-caches without the folders that have their own row,
@@ -404,6 +409,20 @@ struct Shell: Sendable {
         entries["onedrive-logs"].flatMap { $0.kb > oneDriveWarnKB ? $0.kb : nil }
     }
 
+    /// The largest things directly inside what a clean-up item or build folder takes up.
+    func inside(_ item: Choice) async -> [Node] {
+        let keep = allRows.first { $0.id == item.id }.map { Set(ownRows(inside: $0).flatMap(\.paths)) } ?? []
+        var found: [Node] = []
+        for path in item.paths {
+            guard let batches = shell.stream("tree", path) else { return [] }
+            for await lines in batches { found += lines.compactMap(Node.init).filter { $0.folder == path && !keep.contains($0.path) } }
+        }
+        return Array(found.sorted { $0.kb > $1.kb }.prefix(15))
+    }
+
+    /// A path as people write it, with ~ for the home folder.
+    func short(_ path: String) -> String { path == home || path.hasPrefix(home + "/") ? "~" + path.dropFirst(home.count) : path }
+
     func row(at path: String) -> Row? {
         allRows.first { $0.keys.contains { entries[$0]?.paths.contains(path) == true } }
     }
@@ -423,6 +442,10 @@ struct Shell: Sendable {
                 if !r.ok { failure = r.out }
             }
             for key in row.keys { await shell.mbg("items", key).forEach(store) }
+            // the size of all caches includes the ones with their own row
+            if let caches = allRows.first(where: { $0.id == "user-caches" }), ownRows(inside: caches).contains(where: { row.keys.contains($0.key) }) {
+                entries[caches.id]?.kb -= before - kb(row)
+            }
             steps![i].status = failure.map { .failed($0) } ?? .done(max(0, before - kb(row)))
         }
         selected = []
@@ -464,21 +487,21 @@ struct Shell: Sendable {
 
     static let largestShown = 1000
 
-    func findOld(root: String, days: Int) async {
-        let query = "\(root)|\(days)"
-        if oldScan == nil || oldQuery != query {
+    /// Every build folder in `root`, whatever its age.
+    func findOld(root: String) async {
+        if oldScan == nil || oldRoot != root {
             oldScan?.cancel()
-            if oldQuery != query { old = nil }   // the same search again keeps its list until the new one is complete
-            oldQuery = query
-            oldScan = Task { await searchOld(root, days) }
+            if oldRoot != root { old = nil }   // the same search again keeps its list until the new one is complete
+            oldRoot = root
+            oldScan = Task { await searchOld(root) }
         }
         await oldScan?.value
     }
 
-    private func searchOld(_ root: String, _ days: Int) async {
+    private func searchOld(_ root: String) async {
         let first = old == nil
         var found: [Sized] = []
-        if let batches = shell.stream("old", root, String(days)) {
+        if let batches = shell.stream("old", root, "0") {
             for await lines in batches {
                 found = biggestFirst(found + lines.compactMap(Sized.init))
                 if first && !Task.isCancelled { old = found }

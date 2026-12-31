@@ -45,6 +45,12 @@ import XCTest
         guard case .done(let freed)? = m.steps?.first?.status else { return XCTFail("clean did not finish: \(String(describing: m.steps))") }
         XCTAssertEqual(freed, 3 << 10, accuracy: 64)
 
+        // what a cache with its own row took up is gone, not moved to "Other app caches"
+        m.selected = ["go-build"]
+        await m.clean()
+        XCTAssertFalse(fm.fileExists(atPath: home + "/Library/Caches/go-build/f"))
+        XCTAssertEqual(m.kb(other), 0, accuracy: 64)
+
         // one scan of home, however many views ask, and it covers the folders inside
         async let a: Void = m.listFolders(), b: Void = m.listFolders()
         _ = await (a, b)
@@ -70,8 +76,13 @@ import XCTest
         let app = try XCTUnwrap(map.area(of: home + "/proj/app")), file = try XCTUnwrap(m.tree.node(at: home + "/proj/app"))
         XCTAssertEqual(app.width * app.height / (400 * 300), Double(file.kb) / Double(m.tree.homeNode.kb), accuracy: 0.05)
 
-        await m.findOld(root: home + "/proj", days: 30)
+        await m.findOld(root: home + "/proj")
+        let build = try XCTUnwrap(m.old?.first)
         XCTAssertEqual(m.old?.map(\.path), [home + "/proj/app/node_modules"])
+        XCTAssertEqual(build.changed.timeIntervalSinceNow, -90 * 86400, accuracy: 60)
+        XCTAssertEqual(OldView.byAge([10, 0, 45, 8, 400].map { Sized(kb: 1, path: "\($0)", changed: Date(timeIntervalSinceNow: -$0 * 86400)) }).map { $1.map(\.path) }, [["400.0"], ["45.0"], ["10.0", "8.0"], ["0.0"]])
+        let inside = await m.inside(Choice(id: build.path, name: "", note: "", kb: build.kb, paths: [build.path], removal: ""))
+        XCTAssertEqual(inside.map(\.name), ["f"])
     }
 
     /// A scan nobody needs any more must not keep reading the disk.
