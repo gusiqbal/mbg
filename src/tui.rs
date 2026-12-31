@@ -225,7 +225,7 @@ fn sort(rows: &mut Rows) {
 fn browse_home(home: &Path) {
     say(&format!("{CLS}{B}largest in {}{R} (scanning...)\n\n", home.display()));
     let folders = Mutex::new(HashMap::<PathBuf, Rows>::new());
-    disk::tree(home, |path, kb| {
+    disk::tree(home, |path, disk::Entry { kb, .. }| {
         let parent = path.parent().unwrap_or(home);
         folders.lock().unwrap().entry(parent.to_path_buf()).or_default().push((kb, path.to_path_buf()));
         if parent == home {

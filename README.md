@@ -36,7 +36,7 @@ cargo test        # sizes against du, deletion in temporary folders
 
 ## Mac app
 
-`app/` is a SwiftUI app over the same binary, which it carries inside. It reads items, sizes and commands from `mbg items`, and a test fails when its item names and the tool disagree.
+`app/` is a SwiftUI app over the same binary, which it carries inside. It reads items, sizes and commands from `mbg items`, folders from `mbg tree` and processes from `mbg procs`, and a test fails when its item names and the tool disagree.
 
 ```bash
 ./app/build.sh                      # builds app/build/Mac Bin Gone.app
@@ -44,4 +44,11 @@ open "app/build/Mac Bin Gone.app"
 cargo build --release && cd app && swift test   # runs the model against a throwaway HOME
 ```
 
-Tabs: Clean up (grouped, with a confirmation that can show the exact commands), Large folders, Old builds (moves to the Trash), and Activity (the heaviest apps, plus running dev servers, containers, simulators and emulators, each with a stop button). It also sits in the menu bar. Building needs macOS 13 or later and Xcode's Swift toolchain.
+Tabs:
+
+- Clean up: grouped, with a confirmation that can show the exact commands.
+- Large folders: a folder tree with size on disk, file size, number of files and folders, and last change; the 1,000 largest files; file types; and a map of the home folder where the area of a block is its size. Items under 1 MB are added up in one line per folder. This tab only looks, it deletes nothing.
+- Old builds: moves to the Trash.
+- Activity: processes by app with CPU, memory, disk and network, and End task; graphs of the last 60 seconds for the whole Mac; and running dev servers, containers, simulators and emulators, each with a stop button. CPU is a share of all cores together. macOS does not give disk use for processes of other users.
+
+It also sits in the menu bar. Building needs macOS 13 or later and Xcode's Swift toolchain.

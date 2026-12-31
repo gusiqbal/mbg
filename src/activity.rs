@@ -2,8 +2,9 @@
 use libc::{c_int, c_void};
 use std::collections::HashMap;
 use std::ffi::CStr;
+use std::io::Write;
 use std::process::Command;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// stdout of a command, or nothing if it cannot run.
 fn out(exe: &str, args: &[&str]) -> String {
@@ -52,47 +53,86 @@ fn locked(p: &Ps, me: u32) -> bool {
     p.uid != me || ["/System/", "/Library/", "/usr/libexec/", "/usr/sbin/", "/usr/bin/", "/sbin/", "/bin/"].iter().any(|s| p.path.starts_with(s))
 }
 
-/// memKB, cpu%, count, stoppable, app, pids: processes added up per app, most memory first.
-/// CPU is what each process used while top was reading memory, so no second top sample is needed.
-pub fn procs() {
-    const PS: [&str; 2] = ["-Ao", "pid=,uid=,time=,comm="];
-    let before = out("ps", &PS);
-    let started = Instant::now();
-    let mem = out("top", &["-l", "1", "-n", "5000", "-stats", "pid,mem"]);
-    let secs = started.elapsed().as_secs_f64();
-    let after = out("ps", &PS);
-
-    let before: HashMap<i32, f64> = parse_ps(&before).map(|p| (p.pid, p.cpu)).collect();
-    let mem: HashMap<i32, f64> = mem
+/// KB of memory per process as top counts it. top may read every process and this tool only the user's own,
+/// but it takes half a second of CPU time to do so.
+fn top_memory() -> HashMap<i32, f64> {
+    out("top", &["-l", "1", "-n", "5000", "-stats", "pid,mem"])
         .lines()
         .skip_while(|l| !l.starts_with("PID"))
         .filter_map(|l| {
             let mut f = l.split_whitespace();
             Some((f.next()?.trim_end_matches('*').parse().ok()?, mem_kb(f.next()?)))
         })
-        .collect();
+        .collect()
+}
 
-    #[derive(Default)]
-    struct App {
-        kb: f64,
-        cpu: f64,
-        pids: Vec<String>,
-        locked: bool,
-    }
+/// KB of memory (the same figure as top's) and bytes read and written so far. None for other users' processes.
+fn rusage(pid: i32) -> Option<(f64, u64)> {
+    let mut info: libc::rusage_info_v2 = unsafe { std::mem::zeroed() };
+    let r = unsafe { libc::proc_pid_rusage(pid, libc::RUSAGE_INFO_V2, (&raw mut info).cast()) };
+    (r == 0).then(|| (info.ri_phys_footprint as f64 / 1024.0, info.ri_diskio_bytesread + info.ri_diskio_byteswritten))
+}
+
+/// A line of nettop, "Microsoft Edge H.1234,5000,700,": the process and its bytes in and out so far.
+fn parse_net(line: &str) -> Option<(i32, u64)> {
+    let mut f = line.trim_end_matches(',').rsplitn(3, ',');
+    let (sent, received) = (f.next()?.parse::<u64>().ok()?, f.next()?.parse::<u64>().ok()?);
+    Some((f.next()?.rsplit('.').next()?.parse().ok()?, sent + received))
+}
+
+/// What every process has used so far.
+struct Usage {
+    at: Instant,
+    ps: String,
+    own: HashMap<i32, (f64, u64)>,
+    net: HashMap<i32, u64>,
+}
+
+fn usage() -> Usage {
+    let ps = out("ps", &["-Ao", "pid=,uid=,time=,comm="]);
+    let at = Instant::now();
+    let own = parse_ps(&ps).filter_map(|p| Some((p.pid, rusage(p.pid)?))).collect();
+    // external: a dev server talking to a browser on this Mac is not network use
+    let net = out("nettop", &["-P", "-x", "-n", "-L", "1", "-t", "external", "-J", "bytes_in,bytes_out"]);
+    Usage { at, ps, own, net: net.lines().filter_map(parse_net).collect() }
+}
+
+/// pid, memKB, % of one core, disk and network bytes a second, stoppable, app, process: most memory first.
+/// With `every`, prints that again after so many seconds, with what was used in between.
+pub fn procs(every: Option<u64>) {
+    const TOP_ROUNDS: usize = 5; // how often other users' memory is read again
     let me = unsafe { libc::getuid() };
-    let mut apps: HashMap<&str, App> = HashMap::new();
-    for p in parse_ps(&after) {
-        let Some(kb) = mem.get(&p.pid) else { continue };
-        let a = apps.entry(app_name(p.path)).or_default();
-        a.kb += kb;
-        a.cpu += (p.cpu - before.get(&p.pid).unwrap_or(&p.cpu)).max(0.0) / secs * 100.0;
-        a.pids.push(p.pid.to_string());
-        a.locked |= locked(&p, me);
-    }
-    let mut apps: Vec<_> = apps.into_iter().collect();
-    apps.sort_by(|a, b| b.1.kb.total_cmp(&a.1.kb));
-    for (name, a) in apps.iter().take(15) {
-        println!("{:.0}\t{:.1}\t{}\t{}\t{name}\t{}", a.kb, a.cpu, a.pids.len(), !a.locked as u8, a.pids.join(" "));
+    let mut memory = HashMap::new();
+    let mut before = usage();
+    let mut wait = Duration::from_millis(500);
+    for round in 0.. {
+        std::thread::sleep(wait);
+        if round % TOP_ROUNDS == 0 {
+            memory = top_memory();
+        }
+        let now = usage();
+        let secs = (now.at - before.at).as_secs_f64();
+        let cpu: HashMap<i32, f64> = parse_ps(&before.ps).map(|p| (p.pid, p.cpu)).collect();
+        let mut rows: Vec<_> = parse_ps(&now.ps)
+            .filter_map(|p| {
+                let own = now.own.get(&p.pid);
+                let kb = own.map(|o| o.0).or_else(|| memory.get(&p.pid).copied())?;
+                let cpu = (p.cpu - cpu.get(&p.pid).unwrap_or(&p.cpu)).max(0.0) / secs * 100.0;
+                let since = |new: Option<u64>, old: Option<u64>| new.unwrap_or(0).saturating_sub(old.or(new).unwrap_or(0)) as f64 / secs;
+                let disk = since(own.map(|o| o.1), before.own.get(&p.pid).map(|o| o.1));
+                let net = since(now.net.get(&p.pid).copied(), before.net.get(&p.pid).copied());
+                let name = p.path.rsplit('/').next().unwrap();
+                let line = format!("{}\t{kb:.0}\t{cpu:.1}\t{disk:.0}\t{net:.0}\t{}\t{}\t{name}\n", p.pid, !locked(&p, me) as u8, app_name(p.path));
+                Some((kb, line))
+            })
+            .collect();
+        rows.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let end = if every.is_some() { "end\n" } else { "" };
+        print!("{}{end}", rows.into_iter().map(|r| r.1).collect::<String>());
+        let _ = std::io::stdout().flush();
+        let Some(every) = every else { return };
+        wait = Duration::from_secs(every);
+        before = now;
     }
 }
 
@@ -233,6 +273,20 @@ mod tests {
         assert_eq!([mem_kb("512K"), mem_kb("2M+"), mem_kb("1G-"), mem_kb("0B")], [512.0, 2048.0, 1048576.0, 0.0]);
         assert_eq!(emulator("77 /sdk/qemu-system-aarch64 -netdelay none -avd Pixel_9 -port 5554").as_deref(), Some("emu\t77\tPixel_9\tAndroid emulator\n"));
         assert_eq!(emulator("78 grep qemu-system -avd x"), None);
+    }
+
+    #[test]
+    fn reads_nettop_lines() {
+        assert_eq!(parse_net("Microsoft Edge H.1234,5000,700,"), Some((1234, 5700)));
+        assert_eq!(parse_net("com.apple.WebKi.77,0,1,"), Some((77, 1)));
+        assert_eq!(parse_net(",bytes_in,bytes_out,"), None);
+    }
+
+    #[test]
+    fn reads_what_this_process_uses() {
+        let (kb, _) = rusage(std::process::id() as i32).unwrap();
+        assert!(kb > 100.0 && kb < 10_485_760.0, "{kb}");
+        assert_eq!(rusage(1), None, "launchd belongs to root");
     }
 
     #[test]

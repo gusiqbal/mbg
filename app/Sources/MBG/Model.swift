@@ -73,6 +73,90 @@ struct Sized: Identifiable {
     }
 }
 
+/// A file or folder in the home folder (a line of `mbg tree`).
+struct Node: Identifiable {
+    let path: String, isDir: Bool
+    let kb: Int, lengthKB: Int   // on disk, and as the files themselves say
+    let files: Int, folders: Int, changed: Date
+    var depth = 0, share = 0.0   // where it is in the list, and how much of its folder it takes up
+    var isRest = false           // everything in a folder that is too small for a line of its own
+    var id: String { path }
+    var name: String { isRest ? "Items under 1 MB" : (path as NSString).lastPathComponent }
+    var folder: String { (path as NSString).deletingLastPathComponent }
+
+    init(path: String, isDir: Bool, kb: Int, lengthKB: Int, files: Int, folders: Int, changed: Date) {
+        self.path = path; self.isDir = isDir; self.kb = kb; self.lengthKB = lengthKB
+        self.files = files; self.folders = folders; self.changed = changed
+    }
+
+    init?(_ line: String) {
+        let f = line.split(separator: "\t", maxSplits: 5)
+        guard f.count == 6, let kb = Int(f[0]), let length = Int(f[1]), let files = Int(f[2]), let folders = Int(f[3]), let changed = Double(f[4]) else { return nil }
+        let isDir = f[5].last == "/"
+        self.init(path: String(isDir ? f[5].dropLast() : f[5]), isDir: isDir, kb: kb, lengthKB: length, files: files, folders: folders, changed: Date(timeIntervalSince1970: changed))
+    }
+}
+
+/// What the home scan found, as far as it has got.
+struct Tree {
+    let home: String
+    var folders: [String: [Node]] = [:]   // what is in each folder, biggest first
+    var version = 0                       // goes up with every change
+
+    /// The home folder itself.
+    var homeNode: Node {
+        let all = folders[home] ?? []
+        return Node(path: home, isDir: true, kb: all.reduce(0) { $0 + $1.kb }, lengthKB: all.reduce(0) { $0 + $1.lengthKB },
+                    files: all.reduce(0) { $0 + $1.files }, folders: all.reduce(0) { $0 + $1.folders + ($1.isDir ? 1 : 0) }, changed: all.map(\.changed).max() ?? .distantPast)
+    }
+
+    /// What is in a folder, biggest first, ending with one line for all that is too small to be listed.
+    func contents(of dir: Node) -> [Node] {
+        var all = folders[dir.path] ?? []
+        let listed = Node(path: "", isDir: true, kb: all.reduce(0) { $0 + $1.kb }, lengthKB: all.reduce(0) { $0 + $1.lengthKB },
+                          files: all.reduce(0) { $0 + $1.files }, folders: all.reduce(0) { $0 + $1.folders + ($1.isDir ? 1 : 0) }, changed: dir.changed)
+        if dir.files > listed.files || dir.folders > listed.folders {
+            var rest = Node(path: dir.path + "/", isDir: false, kb: max(0, dir.kb - listed.kb), lengthKB: max(0, dir.lengthKB - listed.lengthKB),
+                            files: dir.files - listed.files, folders: dir.folders - listed.folders, changed: dir.changed)
+            rest.isRest = true
+            all.append(rest)
+        }
+        return all
+    }
+
+    /// The lines of the folder list: what is in home, and under each open folder what is in that.
+    func rows(open: Set<String>, order: [KeyPathComparator<Node>]) -> [Node] {
+        var rows: [Node] = []
+        func add(_ dir: Node, _ depth: Int) {
+            for var node in contents(of: dir).sorted(using: order) {
+                node.depth = depth
+                node.share = Double(node.kb) / Double(max(1, dir.kb))
+                rows.append(node)
+                if open.contains(node.path) { add(node, depth + 1) }
+            }
+        }
+        add(homeNode, 0)
+        return rows
+    }
+
+    func node(at path: String) -> Node? {
+        let dir = (path as NSString).deletingLastPathComponent
+        return folders[dir]?.first { $0.path == path }
+    }
+}
+
+/// All files with one extension added up (a line of `mbg tree` that starts with "ext").
+struct FileType: Identifiable {
+    let ext: String, kb: Int, files: Int
+    var id: String { ext }
+
+    init?(_ line: String) {
+        let f = line.split(separator: "\t", omittingEmptySubsequences: false)
+        guard f.count == 4, f[0] == "ext", let kb = Int(f[1]), let files = Int(f[2]) else { return nil }
+        self.kb = kb; self.files = files; ext = String(f[3])
+    }
+}
+
 struct Step: Identifiable {
     enum Status: Equatable { case waiting, running, done(Int), failed(String), skipped }
     let row: Row
@@ -80,17 +164,33 @@ struct Step: Identifiable {
     var id: String { row.id }
 }
 
-/// One app's processes added up (a line of `mbg procs`).
+/// What a process, or an app with all its processes, is using.
+struct Usage {
+    var kb = 0, cpu = 0.0, disk = 0.0, net = 0.0   // cpu in % of one core; disk and net in bytes a second
+
+    static func + (a: Usage, b: Usage) -> Usage {
+        Usage(kb: a.kb + b.kb, cpu: a.cpu + b.cpu, disk: a.disk + b.disk, net: a.net + b.net)
+    }
+}
+
+/// A line of `mbg procs`.
 struct Proc: Identifiable {
-    let kb: Int, cpu: Double, count: Int, stoppable: Bool, name: String, pids: [Int32]
-    var id: String { name }
+    let pid: Int32, use: Usage, stoppable: Bool, app: String, name: String
+    var id: String { String(pid) }
 
     init?(_ line: String) {
-        let f = line.split(separator: "\t", maxSplits: 5, omittingEmptySubsequences: false).map(String.init)
-        guard f.count == 6, let kb = Int(f[0]), let cpu = Double(f[1]), let count = Int(f[2]) else { return nil }
-        self.kb = kb; self.cpu = cpu; self.count = count; stoppable = f[3] == "1"; name = f[4]
-        pids = f[5].split(separator: " ").compactMap { Int32($0) }
+        let f = line.split(separator: "\t", maxSplits: 7, omittingEmptySubsequences: false).map(String.init)
+        guard f.count == 8, let pid = Int32(f[0]), let kb = Int(f[1]), let cpu = Double(f[2]), let disk = Double(f[3]), let net = Double(f[4]) else { return nil }
+        self.pid = pid; use = Usage(kb: kb, cpu: cpu, disk: disk, net: net); stoppable = f[5] == "1"; app = f[6]; name = f[7]
     }
+}
+
+/// One app with its processes, heaviest first.
+struct AppUse: Identifiable {
+    enum Section: String, CaseIterable { case apps = "Apps", background = "Background processes", system = "macOS processes" }
+    let name: String, procs: [Proc], use: Usage, section: Section, icon: NSImage?
+    var stoppable: Bool { procs.allSatisfy(\.stoppable) }
+    var id: String { name }
 }
 
 /// A dev server, container, simulator or emulator that is running (a line of `mbg stack`).
@@ -187,13 +287,14 @@ struct Shell: Sendable {
     @Published var finished = false
     @Published var stopping = false
     @Published var old: [Sized]?    // biggest first; nil until the Old builds tab has scanned
-    @Published private var folders: [String: [Sized]] = [:]        // what the home scan found in each folder, biggest first
-    @Published private var smallFolders: [String: [Sized]] = [:]   // folders the home scan lists nothing for
+    @Published private(set) var tree: Tree
+    @Published private(set) var largestFiles: [Node] = []
+    @Published private(set) var types: [FileType] = []            // known once the home scan is complete
     @Published var problem: String?   // shown in place of the headline when a scan cannot run
     @Published var freeKB = 0
     @Published var totalKB = 0
     @Published var generation = 0   // bumped when sizes on disk may have changed; the folder lists reload on it
-    @Published var procs: [Proc] = []
+    @Published var apps: [AppUse] = []
     @Published var stack: [StackItem] = []
     @Published var health: Health?
     @Published var activityProblem: String?
@@ -205,7 +306,7 @@ struct Shell: Sendable {
     private var refreshing = false
     // One run per list: switching tabs must not start a second scan while the first is still going.
     private var homeScan: Task<Void, Never>?
-    private var homeMeasured = false   // `folders` is a complete scan, maybe from before the last clean
+    private var homeMeasured = false   // `tree` is a complete scan, maybe from before the last clean
     private var oldScan: Task<Void, Never>?
     private var oldQuery = ""
 
@@ -213,6 +314,7 @@ struct Shell: Sendable {
         let env = ProcessInfo.processInfo.environment
         self.shell = shell ?? Shell(tool: Bundle.main.path(forResource: "mbg", ofType: nil) ?? env["MBG_TOOL"] ?? "", env: env)
         home = self.shell.env["HOME"] ?? NSHomeDirectory()
+        tree = Tree(home: home)
     }
 
     func start() async {
@@ -248,8 +350,7 @@ struct Shell: Sendable {
     func diskChanged() {
         generation += 1
         homeScan?.cancel(); homeScan = nil
-        if !homeMeasured { folders = [:] }
-        smallFolders = [:]
+        if !homeMeasured { show([:], []) }
         oldScan?.cancel(); oldScan = nil
         do {
             let v = try URL(fileURLWithPath: home).resourceValues(forKeys: [.volumeTotalCapacityKey, .volumeAvailableCapacityForImportantUsageKey])
@@ -331,39 +432,37 @@ struct Shell: Sendable {
 
     // MARK: Folder lists
 
-    /// What is in a folder, biggest first, as far as it has been measured.
-    func inside(_ dir: String) -> [Sized] { folders[dir] ?? smallFolders[dir] ?? [] }
-
-    /// Makes sure `inside(dir)` is filled in. The home folder is measured once, with everything inside it,
-    /// so a folder that is already listed opens without waiting.
-    func open(_ dir: String) async {
+    /// Measures the home folder once, with everything inside it, however many views ask.
+    func listFolders() async {
         let scan = homeScan ?? Task { await measureHome() }
         homeScan = scan
-        if homeMeasured || folderKB(dir) == nil { await scan.value }
-        guard folders[dir] == nil, smallFolders[dir] == nil, !Task.isCancelled else { return }
-        // nothing in it is big enough for the home scan to list, so it is quick to read by itself
-        let now = generation, small = biggestFirst((await shell.mbg("top", dir)).compactMap(Sized.init))
-        if now == generation { smallFolders[dir] = small }
+        await scan.value
     }
 
     /// The first scan shows folders as they are finished; a later one replaces the old list when it is complete.
     private func measureHome() async {
-        guard let batches = shell.stream("tree", home) else { return }
-        var found: [String: [Sized]] = [:]
+        guard let batches = shell.stream("tree", home) else { problem = "The mbg tool is missing"; return }
+        var found: [String: [Node]] = [:], largest: [Node] = [], kinds: [FileType] = [], shown = Date.distantPast
         for await lines in batches {
-            let new = Dictionary(grouping: lines.compactMap(Sized.init)) { ($0.path as NSString).deletingLastPathComponent }
-            for (dir, items) in new { found[dir] = biggestFirst((found[dir] ?? []) + items) }
-            if !homeMeasured && !Task.isCancelled { folders = found }
+            let new = lines.compactMap(Node.init)
+            for (dir, items) in Dictionary(grouping: new, by: \.folder) { found[dir] = ((found[dir] ?? []) + items).sorted { $0.kb > $1.kb } }
+            largest = Array((largest + new.filter { !$0.isDir }).sorted { $0.kb > $1.kb }.prefix(Self.largestShown))
+            kinds += lines.compactMap(FileType.init)
+            // twice a second: drawing the list and the map for every batch would hold up the scan itself
+            if !homeMeasured && !Task.isCancelled && shown.timeIntervalSinceNow < -0.5 { show(found, largest); shown = Date() }
         }
         if Task.isCancelled { return }
-        folders = found
+        show(found, largest)
+        types = kinds
         homeMeasured = true
     }
 
-    /// Size of a folder inside home, once it has been measured.
-    func folderKB(_ dir: String) -> Int? {
-        folders[(dir as NSString).deletingLastPathComponent]?.first { $0.path == dir }?.kb
+    private func show(_ found: [String: [Node]], _ largest: [Node]) {
+        tree = Tree(home: home, folders: found, version: tree.version + 1)
+        largestFiles = largest
     }
+
+    static let largestShown = 1000
 
     func findOld(root: String, days: Int) async {
         let query = "\(root)|\(days)"
@@ -396,16 +495,36 @@ struct Shell: Sendable {
         guard !refreshing else { return }
         refreshing = true
         defer { refreshing = false }
-        async let p = shell.mbg("procs"), s = shell.mbg("stack"), h = shell.mbg("sys")
-        procs = (await p).compactMap(Proc.init)
+        async let s = shell.mbg("stack"), h = shell.mbg("sys")
         stack = (await s).compactMap(StackItem.init)
         health = (await h).first.flatMap(Health.init)
+    }
+
+    /// Keeps `apps` up to date until the task that runs this is cancelled.
+    func watchProcesses(every seconds: Int) async {
+        guard let batches = shell.stream("procs", String(seconds)) else { activityProblem = "The mbg tool is missing"; return }
+        var sample: [Proc] = []
+        for await lines in batches {
+            for line in lines {
+                if line == "end" { apps = Self.byApp(sample); sample = [] } else if let p = Proc(line) { sample.append(p) }
+            }
+        }
+    }
+
+    private static func byApp(_ procs: [Proc]) -> [AppUse] {
+        let open = NSWorkspace.shared.runningApplications.filter { $0.activationPolicy == .regular }
+        let icons = Dictionary(open.map { ($0.processIdentifier, $0.icon) }, uniquingKeysWith: { a, _ in a })
+        return Dictionary(grouping: procs, by: \.app).map { name, procs in
+            let main = procs.first { icons[$0.pid] != nil }
+            let section: AppUse.Section = main != nil ? .apps : procs.allSatisfy(\.stoppable) ? .background : .system
+            return AppUse(name: name, procs: procs, use: procs.reduce(Usage()) { $0 + $1.use }, section: section, icon: main.flatMap { icons[$0.pid] ?? nil })
+        }
     }
 
     /// The one-line answer to "why is this Mac slow", worst cause first.
     var verdict: (title: String, detail: String) {
         guard let h = health else { return ("Checking this Mac…", "") }
-        let detail = "\(size(h.swapKB)) swap, load \(h.load.formatted(.number.precision(.fractionLength(1)))) on \(h.cores) cores, \(h.freePercent)% of memory free"
+        let detail = "\(memory(h.swapKB)) swap, load \(h.load.formatted(.number.precision(.fractionLength(1)))) on \(h.cores) cores, \(h.freePercent)% of memory free"
         if h.swapKB > h.ramKB { return ("This Mac is out of memory", detail) }
         if h.load > Double(h.cores) * overloadPerCore { return ("This Mac is overloaded", detail) }
         if freeKB < lowDiskKB { return ("The disk is almost full", detail) }
@@ -419,12 +538,15 @@ struct Shell: Sendable {
     }
 
     /// Apps get a normal Quit so they can ask about unsaved work; anything else is told to terminate.
-    func quit(_ proc: Proc) async {
+    func quit(_ app: AppUse) async {
+        let running = app.procs.compactMap { NSRunningApplication(processIdentifier: $0.pid) }.filter { $0.activationPolicy == .regular }
+        if running.isEmpty { return await end(app.procs) }
+        activityProblem = running.allSatisfy { $0.terminate() } ? nil : "\(app.name) did not accept the request to quit."
+    }
+
+    func end(_ procs: [Proc]) async {
         activityProblem = nil
-        let apps = proc.pids.compactMap { NSRunningApplication(processIdentifier: $0) }.filter { $0.activationPolicy == .regular }
-        if apps.isEmpty { await signal("pids", proc.pids.map(String.init).joined(separator: " ")) }
-        if !apps.filter({ !$0.terminate() }).isEmpty { activityProblem = "\(proc.name) did not accept the request to quit." }
-        await refreshActivity()
+        await signal("pids", procs.map(\.id).joined(separator: " "))
     }
 
     private func signal(_ kind: String, _ ref: String) async {

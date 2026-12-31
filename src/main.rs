@@ -15,10 +15,13 @@ const USAGE: &str = "usage: mbg [COMMAND]
   clean KEY|all     clean one or every item, asking first
   items [KEY]       key, KB, paths, command
   top [DIR]         KB, path of the 20 largest things in a folder
-  tree [DIR]        KB, path of everything in a folder, and of what is 1 MB or more deeper down,
-                    as soon as each is measured
+  tree [DIR]        KB on disk, KB in length, files, folders, last change, path of everything in a folder,
+                    and of what is 1 MB or more deeper down, as soon as each is measured; a folder's
+                    path ends in /. Then for each file type: ext, KB, files, extension
   old [ROOT [DAYS]] KB, path of build folders not touched for DAYS (30), as soon as each is measured
-  procs|stack|sys   what is running and how loaded the Mac is
+  procs [SECONDS]   pid, KB of memory, % of one core, disk and network bytes a second, can be stopped,
+                    app, process; again every SECONDS if given, and then the line end
+  stack|sys         the local dev stack, and how loaded the Mac is
   stop KIND REF     end one thing that stack or procs listed
   rm PATH...        delete for good, without asking";
 
@@ -155,13 +158,19 @@ fn stale(root: &Path, days: u64, report: impl Fn(&Path, u64) + Sync) {
 /// so the app can show it, and not for each of the many lines below that.
 fn print_tree(dir: &Path) {
     let out = Mutex::new(BufWriter::new(std::io::stdout()));
-    disk::tree(dir, |path, kb| {
+    let types = disk::tree(dir, |path, e| {
         let mut out = out.lock().unwrap();
-        let _ = writeln!(out, "{kb}\t{}", path.display());
+        let slash = if e.dir { "/" } else { "" };
+        let _ = writeln!(out, "{}\t{}\t{}\t{}\t{}\t{}{slash}", e.kb, e.length_kb, e.files, e.folders, e.changed, path.display());
         if path.parent() == Some(dir) {
             let _ = out.flush();
         }
     });
+    let mut out = out.into_inner().unwrap();
+    for (ext, kb, files) in types.iter().filter(|t| t.1 >= disk::TREE_KB) {
+        let _ = writeln!(out, "ext\t{kb}\t{files}\t{ext}");
+    }
+    let _ = out.flush();
 }
 
 fn main() {
@@ -195,7 +204,11 @@ fn main() {
             Ok(days) => stale(&dir(1, home.join("udd")), days, |path, kb| println!("{kb}\t{}", path.display())),
             Err(_) => fail(format!("not a number of days: {}", a[1])),
         },
-        ["procs"] => activity::procs(),
+        ["procs"] => activity::procs(None),
+        ["procs", secs] => match secs.parse() {
+            Ok(secs @ 1..) => activity::procs(Some(secs)),
+            _ => fail(format!("not a number of seconds: {secs}")),
+        },
         ["stack"] => activity::stack(&home.to_string_lossy()),
         ["sys"] => println!("{}", activity::sys().unwrap_or_else(|| fail("could not read the system load".into()))),
         ["stop", kind, what] => activity::stop(kind, what).unwrap_or_else(|e| fail(e)),

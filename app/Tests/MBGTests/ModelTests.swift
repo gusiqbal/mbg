@@ -23,7 +23,7 @@ import XCTest
         // the real tool behind a wrapper that counts how often a folder list is asked for
         let counter = home + "/calls", wrapper = home + "/tool/mbg"
         try fm.createDirectory(atPath: home + "/tool", withIntermediateDirectories: true)
-        try "#!/bin/bash\ncase \"$1\" in top|tree) echo \"$1\" >> '\(counter)' ;; esac\nexec '\(repo.appendingPathComponent("target/release/mbg").path)' \"$@\"\n"
+        try "#!/bin/bash\ncase \"$1\" in tree) echo \"$1\" >> '\(counter)' ;; esac\nexec '\(repo.appendingPathComponent("target/release/mbg").path)' \"$@\"\n"
             .write(toFile: wrapper, atomically: true, encoding: .utf8)
         try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: wrapper)
         let m = Model(shell: Shell(tool: wrapper, env: ["HOME": home, "PATH": "/usr/bin:/bin:/usr/sbin:/sbin"]))
@@ -46,18 +46,29 @@ import XCTest
         XCTAssertEqual(freed, 3 << 10, accuracy: 64)
 
         // one scan of home, however many views ask, and it covers the folders inside
-        async let a: Void = m.open(home), b: Void = m.open(home)
+        async let a: Void = m.listFolders(), b: Void = m.listFolders()
         _ = await (a, b)
-        XCTAssertEqual(m.inside(home).first?.path, home + "/proj")
-        await m.open(home + "/proj/app")
-        XCTAssertEqual(m.inside(home + "/proj/app").map(\.path), [home + "/proj/app/node_modules"])
-        XCTAssertEqual(m.folderKB(home + "/proj/app"), m.folderKB(home + "/proj"))
         XCTAssertEqual(try String(contentsOfFile: counter, encoding: .utf8), "tree\n")
+        let bySize = [KeyPathComparator(\Node.kb, order: .reverse)]
+        XCTAssertEqual(m.tree.rows(open: [], order: bySize).first?.path, home + "/proj")
+        XCTAssertEqual(m.largestFiles.map(\.path).first, home + "/proj/app/node_modules/f")
+        XCTAssertEqual(m.types.first?.ext, "", "the big files here have no extension")
 
-        // a folder with only small things in it is read by itself
-        await m.open(home + "/small")
-        XCTAssertEqual(m.inside(home + "/small").map(\.path), [home + "/small/b", home + "/small/a"])
-        XCTAssertEqual(try String(contentsOfFile: counter, encoding: .utf8), "tree\ntop\n")
+        // open folders show what is in them, one step to the right; what is under 1 MB shares one line
+        let open: Set = [home + "/proj", home + "/proj/app", home + "/small"]
+        let rows = m.tree.rows(open: open, order: [KeyPathComparator(\Node.path)]).filter { $0.path.hasPrefix(home + "/proj") || $0.path.hasPrefix(home + "/small") }
+        XCTAssertEqual(rows.map { String($0.path.dropFirst(home.count)) }, ["/proj", "/proj/app", "/proj/app/node_modules", "/small", "/small/"])
+        XCTAssertEqual(rows.map(\.depth), [0, 1, 2, 0, 1])
+        XCTAssertEqual(rows.map(\.files), [1, 1, 1, 2, 2])
+        XCTAssertEqual(rows[1].share, 1, accuracy: 0.01)
+        XCTAssertTrue(rows[4].isRest && rows[4].kb == rows[3].kb)
+
+        // the map gives everything an area in proportion to its size
+        let map = Layout(m.tree, size: CGSize(width: 400, height: 300))
+        let area = map.blocks.reduce(0) { $0 + $1.rect.width * $1.rect.height }
+        XCTAssertEqual(area, 400 * 300, accuracy: 400 * 300 * 0.05)
+        let app = try XCTUnwrap(map.area(of: home + "/proj/app")), file = try XCTUnwrap(m.tree.node(at: home + "/proj/app"))
+        XCTAssertEqual(app.width * app.height / (400 * 300), Double(file.kb) / Double(m.tree.homeNode.kb), accuracy: 0.05)
 
         await m.findOld(root: home + "/proj", days: 30)
         XCTAssertEqual(m.old?.map(\.path), [home + "/proj/app/node_modules"])
@@ -68,19 +79,19 @@ import XCTest
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("mbg-stop-\(UUID().uuidString)").path
         try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(atPath: dir) }
-        try "#!/bin/bash\nprintf '2048\\t%s/a\\n' \"$2\"\necho $$ > \"$2/pid\"\nexec sleep 30\n".write(toFile: dir + "/mbg", atomically: true, encoding: .utf8)
+        try "#!/bin/bash\nprintf '2048\\t2048\\t1\\t0\\t0\\t%s/a\\n' \"$2\"\necho $$ > \"$2/pid\"\nexec sleep 30\n".write(toFile: dir + "/mbg", atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: dir + "/mbg")
         let m = Model(shell: Shell(tool: dir + "/mbg", env: ["HOME": dir, "PATH": "/usr/bin:/bin"]))
-        let view = Task { await m.open(dir) }
-        for _ in 0..<100 where m.inside(dir).isEmpty { try await Task.sleep(nanoseconds: 50_000_000) }
-        XCTAssertEqual(m.inside(dir).map(\.path), [dir + "/a"], "rows show while the scan is still running")
+        let view = Task { await m.listFolders() }
+        for _ in 0..<100 where m.tree.homeNode.files == 0 { try await Task.sleep(nanoseconds: 50_000_000) }
+        XCTAssertEqual(m.tree.folders[dir]?.map(\.path), [dir + "/a"], "rows show while the scan is still running")
         let pid = try XCTUnwrap(Int32(String(contentsOfFile: dir + "/pid", encoding: .utf8).trimmingCharacters(in: .newlines)))
         XCTAssertEqual(kill(pid, 0), 0)
 
         m.diskChanged()
         for _ in 0..<100 where kill(pid, 0) == 0 { try await Task.sleep(nanoseconds: 50_000_000) }
         XCTAssertNotEqual(kill(pid, 0), 0, "the tool was stopped")
-        XCTAssertTrue(m.inside(dir).isEmpty, "half a scan is not kept")
+        XCTAssertTrue(m.tree.homeNode.files == 0, "half a scan is not kept")
         view.cancel()
     }
 
@@ -96,16 +107,57 @@ import XCTest
         defer { if listener.isRunning { listener.terminate() } }
         try await Task.sleep(nanoseconds: 300_000_000)
 
+        let watch = Task { await m.watchProcesses(every: 1) }
         await m.refreshActivity()
         XCTAssertGreaterThan(try XCTUnwrap(m.health).ramKB, 0)
-        XCTAssertEqual(m.procs.map(\.kb), m.procs.map(\.kb).sorted(by: >))
-        XCTAssertEqual(m.procs.count, 15)
-        XCTAssertTrue(m.procs.allSatisfy { $0.kb > 0 && $0.pids.count == $0.count })
+        for _ in 0..<100 where m.apps.isEmpty { try await Task.sleep(nanoseconds: 100_000_000) }
+        let nc = try XCTUnwrap(m.apps.first { $0.name == "nc" })
+        XCTAssertTrue(nc.procs.contains { $0.pid == listener.processIdentifier })
+        XCTAssertFalse(nc.stoppable, "it runs from /usr/bin, which counts as part of macOS")
+        XCTAssertEqual(nc.section, .system)
+        XCTAssertEqual(Set(m.apps.map(\.name)).count, m.apps.count)
+        XCTAssertTrue(m.apps.allSatisfy { $0.use.kb == $0.procs.reduce(0) { $0 + $1.use.kb } })
 
         let item = try XCTUnwrap(m.stack.first { $0.kind == "port" && $0.name.hasSuffix(":\(port)") }, "listener not listed: \(m.stack.map(\.name))")
         await m.stop([item])
         listener.waitUntilExit()
         XCTAssertNil(m.activityProblem)
         XCTAssertFalse(m.stack.contains { $0.id == item.id })
+        for _ in 0..<100 where m.apps.flatMap(\.procs).contains(where: { $0.pid == listener.processIdentifier }) { try await Task.sleep(nanoseconds: 100_000_000) }
+        XCTAssertFalse(m.apps.flatMap(\.procs).contains { $0.pid == listener.processIdentifier }, "the list follows what is running")
+        watch.cancel()
+    }
+
+    /// Ends a process this test started itself, the way the End task button does.
+    func testEndsOneProcess() async throws {
+        let repo = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let m = Model(shell: Shell(tool: repo.appendingPathComponent("target/release/mbg").path, env: ProcessInfo.processInfo.environment))
+        let sleeper = Process()
+        sleeper.executableURL = URL(fileURLWithPath: "/bin/sleep"); sleeper.arguments = ["30"]
+        try sleeper.run()
+        await m.end([try XCTUnwrap(Proc("\(sleeper.processIdentifier)\t1\t0\t0\t0\t1\tsleep\tsleep"))])
+        sleeper.waitUntilExit()
+        XCTAssertNil(m.activityProblem)
+        XCTAssertEqual(sleeper.terminationReason, .uncaughtSignal)
+    }
+
+    func testSamplesTheWholeMac() async throws {
+        let a = Counters.now()
+        try await Task.sleep(nanoseconds: 300_000_000)
+        let b = Counters.now(), s = Sample(a, b)
+        XCTAssertTrue((0...1).contains(s.cpu) && s.cpu > 0, "\(s.cpu)")
+        XCTAssertTrue(s.memory.used > 1 << 30 && s.memory.used < Int(ProcessInfo.processInfo.physicalMemory), "\(s.memory)")
+        XCTAssertGreaterThan(b.read, 0)
+        XCTAssertFalse(b.net.isEmpty)
+        // counters of 32 bits start again at 0
+        var before = Counters(), after = Counters()
+        before.net = ["en0": (UInt32.max - 99, 0)]; after.net = ["en0": (900, 0)]; after.at = before.at.addingTimeInterval(1)
+        XCTAssertEqual(Sample(before, after).received, 1000)
+    }
+
+    func testSquarifyKeepsAreas() {
+        let sizes = [600.0, 300, 60, 30, 6, 4], rects = squarify(sizes, in: CGRect(x: 10, y: 10, width: 50, height: 20))
+        for (size, r) in zip(sizes, rects) { XCTAssertEqual(r.width * r.height, size, accuracy: 0.001) }
+        for (i, a) in rects.enumerated() { for b in rects[..<i] { XCTAssertLessThan(a.intersection(b).width * a.intersection(b).height, 0.001) } }
     }
 }

@@ -1,7 +1,7 @@
 //! Measuring, searching and deleting folder trees, one directory per task over all cores.
 use libc::{c_char, c_int};
 use std::cell::RefCell;
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ffi::{CStr, CString, OsStr};
 use std::io::{Error, Result};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -9,7 +9,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::ptr;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::SeqCst};
+use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, SystemTime};
 
@@ -61,7 +61,8 @@ struct Attr {
     ino: u64,
     mtime: i64,
     links: u32,
-    bytes: u64,
+    bytes: u64,  // on disk
+    length: u64, // as the file says: more for a sparse or online-only file
 }
 
 fn cpath(path: &Path) -> Result<CString> {
@@ -96,7 +97,7 @@ fn each(fd: &OwnedFd, mut f: impl FnMut(&CStr, Attr)) -> Result<()> {
         | libc::ATTR_CMN_OBJTYPE
         | libc::ATTR_CMN_MODTIME
         | libc::ATTR_CMN_FILEID;
-    want.fileattr = libc::ATTR_FILE_LINKCOUNT | libc::ATTR_FILE_ALLOCSIZE;
+    want.fileattr = libc::ATTR_FILE_LINKCOUNT | libc::ATTR_FILE_ALLOCSIZE | libc::ATTR_FILE_DATALENGTH;
     BUF.with_borrow_mut(|buf| loop {
         let n = unsafe {
             libc::getattrlistbulk(fd.as_raw_fd(), ptr::addr_of_mut!(want).cast(), buf.as_mut_ptr().cast(), buf.len() * 8, 0)
@@ -119,7 +120,7 @@ fn each(fd: &OwnedFd, mut f: impl FnMut(&CStr, Attr)) -> Result<()> {
                 let name_ref = at;
                 let name = take::<libc::attrreference_t>(&mut at);
                 let name = CStr::from_ptr(name_ref.offset(name.attr_dataoffset as isize).cast::<c_char>());
-                let mut a = Attr { dir: false, ino: 0, mtime: 0, links: 1, bytes: 0 };
+                let mut a = Attr { dir: false, ino: 0, mtime: 0, links: 1, bytes: 0, length: 0 };
                 if got.commonattr & libc::ATTR_CMN_OBJTYPE != 0 {
                     a.dir = take::<u32>(&mut at) == VDIR;
                 }
@@ -134,6 +135,9 @@ fn each(fd: &OwnedFd, mut f: impl FnMut(&CStr, Attr)) -> Result<()> {
                 }
                 if got.fileattr & libc::ATTR_FILE_ALLOCSIZE != 0 {
                     a.bytes = take::<libc::off_t>(&mut at) as u64;
+                }
+                if got.fileattr & libc::ATTR_FILE_DATALENGTH != 0 {
+                    a.length = take::<libc::off_t>(&mut at) as u64;
                 }
                 if !failed {
                     f(name, a);
@@ -229,50 +233,113 @@ pub fn sized(paths: Vec<PathBuf>) -> Vec<(u64, PathBuf)> {
 
 const BUILD_DIRS: [&str; 5] = ["node_modules", ".next", "dist", "build", "target"];
 
-/// A folder being added up. Its total goes to the folder it is in once everything inside is read.
+/// What a file, or a folder with everything in it, adds up to.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Entry {
+    pub dir: bool,
+    pub kb: u64,
+    pub length_kb: u64,
+    pub files: u64,
+    pub folders: u64, // inside it
+    pub changed: i64, // when the newest file in it was last changed, in seconds since 1970
+}
+
+/// A file name's extension in lower case, padded with zeros; all zeros if it has none.
+type Ext = [u8; 10];
+type Types = Mutex<HashMap<Ext, (u64, u64)>>; // bytes on disk, files
+
+/// Something like "backup.20261231" or "lib.so.1" has a number at the end and not a type.
+fn extension(name: &[u8]) -> Ext {
+    let mut ext = Ext::default();
+    if let Some(dot) = name.iter().rposition(|c| *c == b'.').filter(|d| *d > 0) {
+        let end = &name[dot + 1..];
+        if end.len() <= ext.len() && end.iter().all(u8::is_ascii_alphanumeric) && end.iter().any(u8::is_ascii_alphabetic) {
+            ext[..end.len()].copy_from_slice(end);
+            ext.make_ascii_lowercase();
+        }
+    }
+    ext
+}
+
+/// A folder being added up. Its totals go to the folder it is in once everything inside is read.
 struct Sum {
     path: PathBuf,
     parent: Option<Arc<Sum>>,
     dev: c_int,
     bytes: AtomicU64,
+    length: AtomicU64,
+    files: AtomicU64,
+    folders: AtomicU64,
+    changed: AtomicI64,
     left: AtomicUsize, // itself and its sub-folders that are not finished
     linked: Arc<Mutex<HashSet<u64>>>,
 }
 
 impl Sum {
-    fn new(path: PathBuf, dev: c_int) -> Arc<Sum> {
-        Arc::new(Sum { path, parent: None, dev, bytes: AtomicU64::new(0), left: AtomicUsize::new(1), linked: Arc::default() })
+    fn new(path: PathBuf, dev: c_int, parent: Option<Arc<Sum>>) -> Arc<Sum> {
+        let linked = parent.as_ref().map_or_else(Arc::default, |p| p.linked.clone());
+        let (left, changed) = (AtomicUsize::new(1), AtomicI64::new(0));
+        let [bytes, length, files, folders] = [0; 4].map(AtomicU64::new);
+        Arc::new(Sum { path, parent, dev, bytes, length, files, folders, changed, left, linked })
     }
 
-    /// Reads one folder and hands its sub-folders to `add`. Calls `report(path, kb)` for the outermost
-    /// folder, and for files and folders inside it from `inner` KB up, contents before their folder.
-    fn read(self: Arc<Sum>, inner: u64, mut add: impl FnMut(Arc<Sum>), report: &impl Fn(&Path, u64)) {
+    fn add(&self, bytes: u64, length: u64, files: u64, folders: u64, changed: i64) {
+        self.bytes.fetch_add(bytes, SeqCst);
+        self.length.fetch_add(length, SeqCst);
+        self.files.fetch_add(files, SeqCst);
+        self.folders.fetch_add(folders, SeqCst);
+        self.changed.fetch_max(changed, SeqCst);
+    }
+
+    /// Reads one folder and hands its sub-folders to `more`. Calls `report` for the outermost folder,
+    /// and for files and folders inside it from `inner` KB up, contents before their folder.
+    fn read(self: Arc<Sum>, inner: u64, types: Option<&Types>, mut more: impl FnMut(Arc<Sum>), report: &impl Fn(&Path, Entry)) {
         if let Some((fd, _)) = open_dir(&self.path).ok().filter(|(_, st)| st.st_dev == self.dev) {
-            let mut bytes = 0;
+            let (mut bytes, mut length, mut files, mut folders, mut changed) = (0, 0, 0, 0, 0);
+            let mut seen: Vec<(Ext, u64, u64)> = Vec::new(); // a folder holds few types, so a list beats a map
             let _ = each(&fd, |name, a| {
                 if a.dir {
                     self.left.fetch_add(1, SeqCst);
-                    let (parent, linked) = (Some(self.clone()), self.linked.clone());
-                    add(Arc::new(Sum { path: child(&self.path, name), parent, dev: self.dev, bytes: AtomicU64::new(0), left: AtomicUsize::new(1), linked }));
-                } else if a.links < 2 || self.linked.lock().unwrap().insert(a.ino) {
-                    bytes += a.bytes;
-                    let kb = a.bytes.div_ceil(1024);
-                    if kb >= inner {
-                        report(&child(&self.path, name), kb);
+                    folders += 1;
+                    more(Sum::new(child(&self.path, name), self.dev, Some(self.clone())));
+                    return;
+                }
+                let first = a.links < 2 || self.linked.lock().unwrap().insert(a.ino);
+                let (on_disk, len) = if first { (a.bytes, a.length) } else { (0, 0) };
+                bytes += on_disk;
+                length += len;
+                files += 1;
+                changed = changed.max(a.mtime);
+                if types.is_some() {
+                    let ext = extension(name.to_bytes());
+                    match seen.iter_mut().find(|t| t.0 == ext) {
+                        Some(t) => (t.1, t.2) = (t.1 + on_disk, t.2 + 1),
+                        None => seen.push((ext, on_disk, 1)),
                     }
                 }
+                let kb = on_disk.div_ceil(1024);
+                if kb >= inner {
+                    report(&child(&self.path, name), Entry { dir: false, kb, length_kb: len.div_ceil(1024), files: 1, folders: 0, changed: a.mtime });
+                }
             });
-            self.bytes.fetch_add(bytes, SeqCst);
+            self.add(bytes, length, files, folders, changed);
+            if let Some(types) = types.filter(|_| !seen.is_empty()) {
+                let mut types = types.lock().unwrap();
+                for (ext, bytes, files) in seen {
+                    let t = types.entry(ext).or_default();
+                    *t = (t.0 + bytes, t.1 + files);
+                }
+            }
         }
         let mut node = self;
         while node.left.fetch_sub(1, SeqCst) == 1 {
-            let bytes = node.bytes.load(SeqCst);
-            let kb = bytes.div_ceil(1024);
+            let [bytes, length, files, folders] = [&node.bytes, &node.length, &node.files, &node.folders].map(|n| n.load(SeqCst));
+            let (kb, changed) = (bytes.div_ceil(1024), node.changed.load(SeqCst));
             if node.parent.is_none() || kb >= inner {
-                report(&node.path, kb);
+                report(&node.path, Entry { dir: true, kb, length_kb: length.div_ceil(1024), files, folders, changed });
             }
             let Some(parent) = &node.parent else { break };
-            parent.bytes.fetch_add(bytes, SeqCst);
+            parent.add(bytes, length, files, folders, changed);
             node = parent.clone();
         }
     }
@@ -282,17 +349,29 @@ impl Sum {
 pub const TREE_KB: u64 = 1024;
 
 /// Measures everything directly in `dir`, and reports what is inside it at any depth from TREE_KB up.
-/// A folder is reported when it is finished, after everything in it.
-pub fn tree(dir: &Path, report: impl Fn(&Path, u64) + Sync) {
+/// A folder is reported when it is finished, after everything in it. Returns what each type of file
+/// adds up to: extension, KB, files, biggest first.
+pub fn tree(dir: &Path, report: impl Fn(&Path, Entry) + Sync) -> Vec<(String, u64, u64)> {
+    let types = Types::default();
     let mut seed = Vec::new();
     for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
         match entry.metadata() {
-            Ok(m) if m.is_dir() => seed.push(Sum::new(entry.path(), m.dev() as c_int)),
-            Ok(m) => report(&entry.path(), (m.blocks() * 512).div_ceil(1024)),
+            Ok(m) if m.is_dir() => seed.push(Sum::new(entry.path(), m.dev() as c_int, None)),
+            Ok(m) => {
+                let bytes = m.blocks() * 512;
+                let mut types = types.lock().unwrap();
+                let t = types.entry(extension(entry.file_name().as_bytes())).or_default();
+                *t = (t.0 + bytes, t.1 + 1);
+                report(&entry.path(), Entry { dir: false, kb: bytes.div_ceil(1024), length_kb: m.len().div_ceil(1024), files: 1, folders: 0, changed: m.mtime() });
+            }
             Err(_) => {}
         }
     }
-    pool(TREE_THREADS, seed, |sum, found| sum.read(TREE_KB, |s| found.push(s), &report));
+    pool(TREE_THREADS, seed, |sum, found| sum.read(TREE_KB, Some(&types), |s| found.push(s), &report));
+    let name = |ext: Ext| String::from_utf8_lossy(&ext).trim_end_matches('\0').to_string();
+    let mut types: Vec<_> = types.into_inner().unwrap().into_iter().map(|(ext, (bytes, files))| (name(ext), bytes.div_ceil(1024), files)).collect();
+    types.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    types
 }
 
 /// Finds build folders under `root` that were last changed more than `days` ago and reports each with
@@ -306,7 +385,7 @@ pub fn old_build_dirs(root: &Path, days: u64, report: impl Fn(&Path, u64) + Sync
     let limit = limit.duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
     pool(MAX_THREADS, vec![Task::Look(root.to_path_buf())], |task, found| {
         let dir = match task {
-            Task::Measure(sum) => return sum.read(u64::MAX, |s| found.push(Task::Measure(s)), &report),
+            Task::Measure(sum) => return sum.read(u64::MAX, None, |s| found.push(Task::Measure(s)), &|path: &Path, e: Entry| report(path, e.kb)),
             Task::Look(dir) => dir,
         };
         let Ok((fd, st)) = open_dir(&dir) else { return };
@@ -315,7 +394,7 @@ pub fn old_build_dirs(root: &Path, days: u64, report: impl Fn(&Path, u64) + Sync
             } else if !BUILD_DIRS.iter().any(|b| b.as_bytes() == name.to_bytes()) {
                 found.push(Task::Look(child(&dir, name)));
             } else if a.mtime < limit {
-                found.push(Task::Measure(Sum::new(child(&dir, name), st.st_dev)));
+                found.push(Task::Measure(Sum::new(child(&dir, name), st.st_dev, None)));
             }
         });
     });
@@ -484,17 +563,33 @@ mod tests {
         t.file("a/deep/er/big", 3 << 20);
         t.file("a/deep/tiny", 10);
         t.file("small/f", 10);
-        t.file("loose", 10);
+        t.file("loose.mp4", 10);
+        let newest = fs::File::options().write(true).open(t.0.join("a/deep/tiny")).unwrap();
+        newest.set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(2_000_000_000)).unwrap();
         let seen = Mutex::new(Vec::new());
-        tree(&t.0, |p, kb| seen.lock().unwrap().push((p.to_path_buf(), kb)));
+        let types = tree(&t.0, |p, e| seen.lock().unwrap().push((p.to_path_buf(), e)));
         let seen = seen.into_inner().unwrap();
         let mut names: Vec<_> = seen.iter().map(|s| s.0.strip_prefix(&t.0).unwrap().to_str().unwrap()).collect();
         let at = |n: &str| names.iter().position(|x| *x == n).unwrap();
         assert!(at("a/deep/er/big") < at("a/deep/er") && at("a/deep/er") < at("a/deep") && at("a/deep") < at("a") && at("a/many") < at("a"));
         names.sort();
-        assert_eq!(names, ["a", "a/deep", "a/deep/er", "a/deep/er/big", "a/many", "loose", "small"]);
-        for (path, kb) in &seen {
-            assert_eq!(*kb, du(&[path]), "{path:?}");
+        assert_eq!(names, ["a", "a/deep", "a/deep/er", "a/deep/er/big", "a/many", "loose.mp4", "small"]);
+        for (path, e) in &seen {
+            assert_eq!(e.kb, du(&[path]), "{path:?}");
+            assert_eq!(e.dir, path.is_dir());
+        }
+        let a = seen.iter().find(|s| s.0 == t.0.join("a")).unwrap().1;
+        assert_eq!((a.files, a.folders), (402, 23));
+        assert_eq!(a.length_kb, (400 * 9_000 + (3u64 << 20) + 10).div_ceil(1024));
+        assert_eq!(a.changed, 2_000_000_000, "the newest file inside, at any depth");
+        assert_eq!(types.iter().map(|t| (t.0.as_str(), t.2)).collect::<Vec<_>>(), [("", 403), ("mp4", 1)]);
+        assert_eq!(types.iter().map(|t| t.1).sum::<u64>(), du(&[&t.0]));
+    }
+
+    #[test]
+    fn a_file_type_is_a_word_after_the_last_dot() {
+        for (name, ext) in [("a.MP4", "mp4"), ("x.tar.gz", "gz"), (".zshrc", ""), ("lib.so.1", ""), ("log.2026-12-31", ""), ("Makefile", ""), ("a.b c", ""), ("f.averylongending", ""), ("end.", "")] {
+            assert_eq!(String::from_utf8_lossy(&extension(name.as_bytes())).trim_end_matches('\0'), ext, "{name}");
         }
     }
 

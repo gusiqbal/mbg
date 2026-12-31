@@ -1,14 +1,18 @@
 import SwiftUI
 
-private let accent = Color(red: 0.145, green: 0.388, blue: 0.922)
-private let tinted = Color.primary.opacity(0.045)
+let accent = Color(red: 0.145, green: 0.388, blue: 0.922)
+let tinted = Color.primary.opacity(0.045)
+let muted = Color.primary.opacity(0.7)   // for text next to the main text; the system's secondary colour is too faint for small text
 private let warning = Color.orange.opacity(0.22)
 private let sizeColumn: CGFloat = 84
-private let refreshSeconds: UInt64 = 10   // how often the Activity tab re-reads what is running
-private let stackIcons = ["port": "network", "docker": "shippingbox", "sim": "iphone", "emu": "iphone"]
 
 func size(_ kb: Int) -> String {
     ByteCountFormatter.string(fromByteCount: Int64(kb) * 1024, countStyle: .file)
+}
+
+/// Memory is counted in units of 1024, as in Activity Monitor: a Mac with 24 GB has 24 GB.
+func memory(_ kb: Int) -> String {
+    ByteCountFormatter.string(fromByteCount: Int64(kb) * 1024, countStyle: .memory)
 }
 
 @main struct MBGApp: App {
@@ -18,7 +22,7 @@ func size(_ kb: Int) -> String {
         Window("Mac Bin Gone", id: "main") {
             ContentView().environmentObject(model).tint(accent).task { await model.start() }
         }
-        .defaultSize(width: 920, height: 760)
+        .defaultSize(width: 1180, height: 820)
         MenuBarExtra("Mac Bin Gone", systemImage: "trash") {
             MenuView().environmentObject(model).tint(accent)
         }
@@ -38,7 +42,7 @@ struct ContentView: View {
             case .activity: ActivityView()
             }
         }
-        .frame(minWidth: 620, minHeight: 520)
+        .frame(minWidth: 780, minHeight: 560)
         .background(Color(nsColor: .windowBackgroundColor))
         .toolbar {
             ToolbarItem(placement: .principal) {
@@ -59,8 +63,8 @@ struct ContentView: View {
 // MARK: Shared pieces
 
 extension View {
-    /// The 13pt secondary text every explanatory line uses.
-    func caption() -> some View { font(.system(size: 13)).foregroundStyle(.secondary) }
+    /// The 13pt quieter text every explanatory line uses.
+    func caption() -> some View { font(.system(size: 13)).foregroundStyle(muted) }
 }
 
 /// The centred reading column every screen uses.
@@ -409,92 +413,6 @@ struct StepRow: View {
     }
 }
 
-// MARK: Large folders
-
-struct LargeView: View {
-    @EnvironmentObject var m: Model
-    @State private var dir = ""
-    @State private var picked: String?
-    @State private var loading = false
-
-    private var items: [Sized] { Array(m.inside(current).prefix(20)) }
-
-    /// What is in this folder but not in the list.
-    private var restKB: Int {
-        let all = m.folderKB(current) ?? m.inside(current).reduce(0) { $0 + $1.kb }
-        return max(0, all - items.reduce(0) { $0 + $1.kb })
-    }
-
-    private var current: String { dir.isEmpty ? m.home : dir }
-
-    private var crumbs: [Sized] {   // kb unused; a crumb is a name for a path
-        current.dropFirst(m.home.count).split(separator: "/").reduce(into: [Sized(kb: 0, path: m.home)]) {
-            $0.append(Sized(kb: 0, path: $0.last!.path + "/" + $1))
-        }
-    }
-
-    var body: some View {
-        Page {
-            Heading(title: "Large folders", subtitle: "The biggest folders come first. Open one to see what is inside.")
-            HStack(spacing: 6) {
-                ForEach(crumbs) { crumb in
-                    let name = crumb.path == m.home ? "Home" : (crumb.path as NSString).lastPathComponent
-                    if crumb.path != m.home {
-                        Image(systemName: "chevron.right").font(.system(size: 10, weight: .semibold)).foregroundStyle(.tertiary)
-                    }
-                    if crumb.path == current { Text(name).fontWeight(.semibold) } else { Button(name) { dir = crumb.path }.buttonStyle(.link) }
-                }
-                Spacer()
-                if loading {
-                    Text("Still measuring folders…").foregroundStyle(.secondary)
-                    ProgressView().controlSize(.small)
-                }
-            }
-            VStack(spacing: 2) { ForEach(items) { row($0) } }
-            if !loading && items.isEmpty { Text("This folder is empty.").foregroundStyle(.secondary) }
-            if !loading && restKB >= 1024 { Text("Everything else in this folder adds up to \(size(restKB)).").foregroundStyle(.secondary) }
-        }
-        .task(id: "\(current)|\(m.generation)") {
-            loading = true
-            await m.open(current)
-            if Task.isCancelled { return }
-            if !items.contains(where: { $0.path == picked }) { picked = items.first?.path }
-            loading = false
-        }
-    }
-
-    private func row(_ item: Sized) -> some View {
-        let on = picked == item.path
-        var isDir: ObjCBool = false
-        FileManager.default.fileExists(atPath: item.path, isDirectory: &isDir)
-        return VStack(alignment: .leading, spacing: 0) {
-            Button { picked = item.path } label: {
-                HStack(spacing: 14) {
-                    Image(systemName: isDir.boolValue ? "folder" : "doc").foregroundStyle(.secondary).frame(width: 20)
-                    Text((item.path as NSString).lastPathComponent).fontWeight(on ? .semibold : .regular)
-                        .lineLimit(1).truncationMode(.middle).frame(maxWidth: .infinity, alignment: .leading)
-                    Bar(fraction: Double(item.kb) / Double(max(1, items.first?.kb ?? 1)), on: on)
-                    Text(size(item.kb)).monospacedDigit().frame(width: sizeColumn, alignment: .trailing)
-                }
-                .padding(.horizontal, 14).frame(minHeight: 44).contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            if on {
-                HStack(spacing: 10) {
-                    if let known = m.row(at: item.path) {
-                        Button("Clean up…") { m.selected = [known.id]; m.tab = .clean; m.confirming = true }
-                            .buttonStyle(Primary()).disabled(m.steps != nil).help("\(known.name) can be cleaned.")
-                    }
-                    if isDir.boolValue { Button("Open") { dir = item.path } }
-                    Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: item.path)]) }
-                }
-                .controlSize(.large).padding(.leading, 48).padding(.bottom, 12)
-            }
-        }
-        .background(on ? tinted : .clear, in: RoundedRectangle(cornerRadius: 10))
-    }
-}
-
 struct Bar: View {
     let fraction: Double
     var on = false
@@ -504,7 +422,7 @@ struct Bar: View {
             ZStack(alignment: .leading) {
                 Capsule().fill(Color.primary.opacity(0.1))
                 Capsule().fill(on ? AnyShapeStyle(.tint) : AnyShapeStyle(Color.primary.opacity(0.3)))
-                    .frame(width: max(4, g.size.width * fraction))
+                    .frame(width: max(2, g.size.width * fraction))
             }
         }
         .frame(height: 6)
@@ -600,82 +518,6 @@ struct OldView: View {
         }
         .padding(.horizontal, 16).padding(.vertical, 10)
         .background(picked.contains(item.path) ? tinted : .clear, in: RoundedRectangle(cornerRadius: 10))
-    }
-}
-
-// MARK: Activity
-
-struct ActivityView: View {
-    @EnvironmentObject var m: Model
-    @State private var ask: Ask?
-
-    /// A stop or quit waiting for the user's yes.
-    struct Ask {
-        let title: String, action: String, run: () async -> Void
-    }
-
-    var body: some View {
-        Page {
-            Heading(title: m.verdict.title, subtitle: m.verdict.detail)
-            if let problem = m.activityProblem { Text(problem).caption() }
-            VStack(alignment: .leading, spacing: 8) {
-                HStack {
-                    Text("Local stack").font(.system(size: 13, weight: .semibold)).foregroundStyle(.secondary)
-                    Spacer()
-                    Button("Stop all") {
-                        let items = m.stack
-                        ask = Ask(title: "Stop all \(items.count) items?", action: "Stop all") { await m.stop(items) }
-                    }
-                    .opacity(m.stack.isEmpty ? 0 : 1).disabled(m.stack.isEmpty)
-                }
-                if m.stack.isEmpty { Text("No dev servers, containers, simulators or emulators are running.").caption() }
-                ForEach(m.stack) { stackRow($0) }
-            }
-            VStack(alignment: .leading, spacing: 4) {
-                Text("Heaviest apps").font(.system(size: 13, weight: .semibold)).foregroundStyle(.secondary).padding(.bottom, 4)
-                ForEach(m.procs) { procRow($0) }
-            }
-        }
-        .task { await poll() }
-        .confirmationDialog(ask?.title ?? "", isPresented: Binding(get: { ask != nil }, set: { if !$0 { ask = nil } }), titleVisibility: .visible) {
-            if let ask { Button(ask.action, role: .destructive) { Task { await ask.run() } } }
-        }
-    }
-
-    private func poll() async {
-        while !Task.isCancelled {
-            await m.refreshActivity()
-            do { try await Task.sleep(nanoseconds: refreshSeconds * 1_000_000_000) } catch { return }
-        }
-    }
-
-    private func stackRow(_ item: StackItem) -> some View {
-        HStack(spacing: 14) {
-            Image(systemName: stackIcons[item.kind] ?? "circle").foregroundStyle(.secondary).frame(width: 20)
-            VStack(alignment: .leading, spacing: 1) {
-                Text(item.name)
-                Text(item.detail.replacingOccurrences(of: m.home, with: "~")).caption().lineLimit(1).truncationMode(.head)
-            }
-            Spacer()
-            Button("Stop") { Task { await m.stop([item]) } }
-        }
-        .padding(.horizontal, 16).padding(.vertical, 10)
-        .background(tinted, in: RoundedRectangle(cornerRadius: 10))
-    }
-
-    private func procRow(_ proc: Proc) -> some View {
-        HStack(spacing: 14) {
-            VStack(alignment: .leading, spacing: 1) {
-                Text(proc.name).lineLimit(1)
-                Text("\(proc.count) \(proc.count == 1 ? "process" : "processes"), \(Int(proc.cpu.rounded()))% CPU").caption()
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            Bar(fraction: Double(proc.kb) / Double(max(1, m.procs.first?.kb ?? 1)))
-            Text(size(proc.kb)).monospacedDigit().frame(width: sizeColumn, alignment: .trailing)
-            Button("Quit") { ask = Ask(title: "Quit \(proc.name)?", action: "Quit") { await m.quit(proc) } }
-                .opacity(proc.stoppable ? 1 : 0).disabled(!proc.stoppable)
-        }
-        .padding(.horizontal, 16).frame(minHeight: 48)
     }
 }
 
